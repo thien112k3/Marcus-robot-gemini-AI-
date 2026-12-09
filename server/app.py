@@ -23,6 +23,7 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
+logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger("marcus_server")
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -442,7 +443,8 @@ class DeviceSession:
                 timeout_sec = config_store.get()["idle_timeout_sec"]
                 if not self.speaking and (time.monotonic() - self.last_activity) > timeout_sec:
                     logger.info("[%s] Idle timeout (%ds), closing channel", self.session_id, timeout_sec)
-                    await self.ws.close(code=1000, reason="Idle timeout")
+                    with contextlib.suppress(Exception):
+                        await self.ws.close(code=1000, reason="Idle timeout")
                     break
         except asyncio.CancelledError:
             raise
@@ -647,7 +649,16 @@ async def vision_explain(
     q_clean = question.strip() or "Hãy mô tả ngắn gọn đồ vật hoặc nội dung chính trong ảnh bằng tiếng Việt."
 
     analysis_text = ""
-    if cfg["vision_mode"] == "hybrid_flash" and cfg["api_key"]:
+    live_connected = bool(session and session.gemini and session.gemini.is_connected)
+    use_rest_vision = bool(
+        cfg["api_key"]
+        and (
+            cfg["vision_mode"] == "hybrid_flash"
+            or not live_connected
+            or (session is not None and session.active_tool_calls > 0)
+        )
+    )
+    if use_rest_vision:
         try:
             analysis_text = await analyze_image_rest(
                 api_key=cfg["api_key"],
@@ -655,35 +666,32 @@ async def vision_explain(
                 jpeg_bytes=jpeg_bytes,
                 question=q_clean,
             )
+            logger.info("Gemini Vision analysis: %s", analysis_text[:180])
         except Exception as exc:
-            logger.warning("REST vision fallback failed: %s", exc)
+            logger.warning("REST vision analysis failed: %s", exc)
 
-    if session and session.gemini and session.gemini.is_connected:
+    if live_connected and session is not None and session.gemini is not None:
         await session.gemini.send_image_jpeg(jpeg_bytes)
         if session.direct_photo_in_flight or session.active_tool_calls == 0:
-            prompt_msg = f"Ảnh camera vừa chụp cho yêu cầu: {q_clean}"
             if analysis_text:
-                prompt_msg += f"\nGhi chú phân tích chi tiết: {analysis_text}\nHãy trả lời tự nhiên thật ngắn gọn bằng giọng nói."
+                prompt_msg = (
+                    f"Ảnh camera vừa chụp cho yêu cầu: {q_clean}\n"
+                    f"Kết quả phân tích ảnh chính xác: {analysis_text}\n"
+                    "Hãy đọc hoặc tóm tắt ngắn gọn, tự nhiên cho người dùng bằng tiếng Việt dựa đúng trên kết quả trên, không bịa thêm."
+                )
             else:
-                prompt_msg += "\nHãy nhìn ảnh vừa gửi và trả lời ngay bằng tiếng Việt thật ngắn gọn, tự nhiên."
+                prompt_msg = (
+                    f"Ảnh camera vừa chụp cho yêu cầu: {q_clean}\n"
+                    "Hãy nhìn ảnh vừa gửi và mô tả đúng sự thật bằng tiếng Việt thật ngắn gọn, không suy đoán vật không thấy."
+                )
             await session.gemini.send_client_text(prompt_msg, end_of_turn=True)
             response_text = analysis_text or "Đã gửi ảnh lên Gemini Live để phân tích."
         else:
             response_text = (
                 analysis_text
-                or "Ảnh camera đã được gửi trực tiếp vào Gemini Live. Hãy mô tả hoặc trả lời người dùng ngay."
+                or "Ảnh camera đã được gửi vào Gemini Live. Hãy mô tả đúng những gì thực sự thấy trong ảnh."
             )
     else:
-        if not analysis_text and cfg["api_key"]:
-            try:
-                analysis_text = await analyze_image_rest(
-                    api_key=cfg["api_key"],
-                    vision_model=cfg["vision_model"],
-                    jpeg_bytes=jpeg_bytes,
-                    question=q_clean,
-                )
-            except Exception as exc:
-                analysis_text = f"Lỗi phân tích ảnh: {exc}"
         response_text = analysis_text or "Đã nhận ảnh nhưng chưa có phiên Gemini Live đang mở."
 
     latest_image.save(jpeg_bytes=jpeg_bytes, question=q_clean, analysis=response_text)
@@ -696,6 +704,15 @@ async def vision_explain(
         }
     )
 
+    if analysis_text:
+        return JSONResponse(
+            {
+                "success": True,
+                "vision_analysis": response_text,
+                "text": response_text,
+                "instruction": "Hãy trả lời người dùng bằng tiếng Việt dựa ĐÚNG trên `vision_analysis` ở trên. Tuyệt đối không bịa thêm vật thể không có trong ảnh.",
+            }
+        )
     return JSONResponse({"success": True, "text": response_text})
 
 

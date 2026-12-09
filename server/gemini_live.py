@@ -48,29 +48,45 @@ async def analyze_image_rest(
     question: str,
 ) -> str:
     url = f"{GEMINI_REST_BASE}/models/{vision_model}:generateContent?key={api_key}"
-    prompt = question.strip() or "Hãy mô tả ngắn gọn và rõ ràng nội dung trong ảnh bằng tiếng Việt."
-    payload = {
-        "contents": [
-            {
-                "role": "user",
-                "parts": [
-                    {"text": prompt},
-                    {
-                        "inline_data": {
-                            "mime_type": "image/jpeg",
-                            "data": base64.b64encode(jpeg_bytes).decode("ascii"),
-                        }
-                    },
-                ],
-            }
-        ],
-        "generationConfig": {
-            "temperature": 0.3,
-            "maxOutputTokens": 400,
-        },
-    }
+    user_q = question.strip() or "Hãy mô tả ngắn gọn đồ vật hoặc cảnh vật chính trong ảnh bằng tiếng Việt."
+    prompt = (
+        "Hãy quan sát THẬT KỸ bức ảnh từ camera robot và trả lời chính xác yêu cầu sau bằng tiếng Việt.\n"
+        "Quy tắc bắt buộc:\n"
+        "- Chỉ mô tả đúng những gì THỰC SỰ NHÌN THẤY rõ ràng trong ảnh.\n"
+        "- Tuyệt đối KHÔNG suy đoán hay bịa thêm vật thể không có trong ảnh.\n"
+        "- Nếu ảnh bị mờ, tối, lóa hoặc chỉ thấy một phần vật thể/bàn tay, hãy nói thật rõ điều đó.\n"
+        f"- Yêu cầu: {user_q}"
+    )
+
+    def _build_payload(include_thinking: bool) -> dict[str, Any]:
+        gen_cfg: dict[str, Any] = {
+            "temperature": 0.1,
+            "maxOutputTokens": 350,
+        }
+        if include_thinking:
+            gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+        return {
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [
+                        {"text": prompt},
+                        {
+                            "inline_data": {
+                                "mime_type": "image/jpeg",
+                                "data": base64.b64encode(jpeg_bytes).decode("ascii"),
+                            }
+                        },
+                    ],
+                }
+            ],
+            "generationConfig": gen_cfg,
+        }
+
     async with httpx.AsyncClient(timeout=25.0) as client:
-        resp = await client.post(url, json=payload)
+        resp = await client.post(url, json=_build_payload(include_thinking=True))
+        if resp.status_code == 400:
+            resp = await client.post(url, json=_build_payload(include_thinking=False))
         resp.raise_for_status()
         data = resp.json()
     candidates = data.get("candidates") or []
@@ -169,7 +185,7 @@ class GeminiLiveSession:
                     "silenceDurationMs": self.silence_duration_ms,
                 },
                 "activityHandling": "START_OF_ACTIVITY_INTERRUPTS",
-                "turnCoverage": "TURN_INCLUDES_ONLY_ACTIVITY",
+                "turnCoverage": "TURN_INCLUDES_ALL_INPUT",
             },
         }
         if "AUDIO" in self.response_modalities:

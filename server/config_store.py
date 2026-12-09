@@ -15,7 +15,9 @@ ENV_FILE = BASE_DIR / ".env"
 DEFAULT_SYSTEM_PROMPT = (
     "Bạn là Marcus, trợ lý robot thông minh chạy trực tiếp trên Gemini Live. "
     "Hãy nói chuyện tự nhiên bằng tiếng Việt, thân thiện, phản hồi nhanh, súc tích và rõ ràng để phát qua loa robot. "
-    "Khi người dùng hỏi về đồ vật, chữ viết, công thức hoặc mã QR trước mặt, hãy gọi công cụ camera phù hợp hoặc nhận xét trực tiếp từ ảnh nhận được."
+    "Khi người dùng hỏi về đồ vật, chữ viết, công thức hoặc mã QR trước mặt, hãy gọi công cụ camera phù hợp. "
+    "Khi nhận được trường `vision_analysis` từ công cụ camera, hãy trả lời ĐÚNG 100% theo nội dung quan sát trong `vision_analysis`, "
+    "tuyệt đối KHÔNG bịa thêm hoặc đoán mò vật thể không được mô tả."
 )
 
 DEFAULT_CONFIG: dict[str, Any] = {
@@ -26,7 +28,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "system_prompt": DEFAULT_SYSTEM_PROMPT,
     "silence_duration_ms": 350,
     "prefix_padding_ms": 120,
-    "vision_mode": "live_direct",
+    "vision_mode": "hybrid_flash",
     "idle_timeout_sec": 90,
     "audio_gain": 0.75,
     "port": 8000,
