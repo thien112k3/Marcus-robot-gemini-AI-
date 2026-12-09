@@ -1,0 +1,9 @@
+server/config.json
+server/.env
+**/__pycache__/
+*.pyc
+firmware/build/
+firmware/managed_components/
+firmware/sdkconfig
+firmware/sdkconfig.old
+firmware/dependencies.lock

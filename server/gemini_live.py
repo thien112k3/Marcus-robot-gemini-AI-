@@ -1,0 +1,355 @@
+from __future__ import annotations
+
+import asyncio
+import base64
+import contextlib
+import json
+import logging
+from typing import Any, Awaitable, Callable
+
+import httpx
+import websockets
+
+logger = logging.getLogger("gemini_live")
+
+GEMINI_WS_BASE = (
+    "wss://generativelanguage.googleapis.com/ws/"
+    "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+)
+GEMINI_REST_BASE = "https://generativelanguage.googleapis.com/v1beta"
+
+
+async def list_gemini_models(api_key: str) -> list[dict[str, Any]]:
+    url = f"{GEMINI_REST_BASE}/models?key={api_key}"
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        resp = await client.get(url)
+        resp.raise_for_status()
+        data = resp.json()
+    models = data.get("models") or []
+    result: list[dict[str, Any]] = []
+    for m in models:
+        name = str(m.get("name") or "").replace("models/", "")
+        methods = m.get("supportedGenerationMethods") or []
+        result.append(
+            {
+                "name": name,
+                "displayName": m.get("displayName", name),
+                "methods": methods,
+                "bidi": "bidiGenerateContent" in methods,
+            }
+        )
+    return result
+
+
+async def analyze_image_rest(
+    api_key: str,
+    vision_model: str,
+    jpeg_bytes: bytes,
+    question: str,
+) -> str:
+    url = f"{GEMINI_REST_BASE}/models/{vision_model}:generateContent?key={api_key}"
+    prompt = question.strip() or "Hãy mô tả ngắn gọn và rõ ràng nội dung trong ảnh bằng tiếng Việt."
+    payload = {
+        "contents": [
+            {
+                "role": "user",
+                "parts": [
+                    {"text": prompt},
+                    {
+                        "inline_data": {
+                            "mime_type": "image/jpeg",
+                            "data": base64.b64encode(jpeg_bytes).decode("ascii"),
+                        }
+                    },
+                ],
+            }
+        ],
+        "generationConfig": {
+            "temperature": 0.3,
+            "maxOutputTokens": 400,
+        },
+    }
+    async with httpx.AsyncClient(timeout=25.0) as client:
+        resp = await client.post(url, json=payload)
+        resp.raise_for_status()
+        data = resp.json()
+    candidates = data.get("candidates") or []
+    if not candidates:
+        return "Không phân tích được ảnh."
+    parts = ((candidates[0].get("content") or {}).get("parts")) or []
+    texts = [p.get("text", "") for p in parts if isinstance(p, dict) and p.get("text")]
+    return "\n".join(texts).strip() or "Không có kết quả văn bản."
+
+
+class GeminiLiveSession:
+    def __init__(
+        self,
+        *,
+        api_key: str,
+        model: str,
+        voice_name: str,
+        system_prompt: str,
+        silence_duration_ms: int = 350,
+        prefix_padding_ms: int = 120,
+        function_declarations: list[dict[str, Any]] | None = None,
+        response_modalities: list[str] | None = None,
+        on_audio: Callable[[bytes, int], Awaitable[None]] | None = None,
+        on_input_transcript: Callable[[str], Awaitable[None]] | None = None,
+        on_output_transcript: Callable[[str], Awaitable[None]] | None = None,
+        on_text: Callable[[str], Awaitable[None]] | None = None,
+        on_interrupted: Callable[[], Awaitable[None]] | None = None,
+        on_turn_complete: Callable[[], Awaitable[None]] | None = None,
+        on_tool_call: Callable[[list[dict[str, Any]]], Awaitable[None]] | None = None,
+        on_error: Callable[[str], Awaitable[None]] | None = None,
+    ) -> None:
+        self.api_key = api_key
+        self.model = model
+        self.voice_name = voice_name
+        self.system_prompt = system_prompt
+        self.silence_duration_ms = silence_duration_ms
+        self.prefix_padding_ms = prefix_padding_ms
+        self.function_declarations = function_declarations or []
+        self.response_modalities = response_modalities or ["AUDIO"]
+
+        self.on_audio = on_audio
+        self.on_input_transcript = on_input_transcript
+        self.on_output_transcript = on_output_transcript
+        self.on_text = on_text
+        self.on_interrupted = on_interrupted
+        self.on_turn_complete = on_turn_complete
+        self.on_tool_call = on_tool_call
+        self.on_error = on_error
+
+        self._ws: Any = None
+        self._recv_task: asyncio.Task[None] | None = None
+        self._send_lock = asyncio.Lock()
+        self._setup_event = asyncio.Event()
+        self._closed = False
+        self.last_error: str = ""
+
+    @property
+    def is_connected(self) -> bool:
+        return self._ws is not None and not self._closed
+
+    async def connect(self, timeout: float = 12.0) -> None:
+        if not self.api_key:
+            raise RuntimeError("Chưa cấu hình GEMINI_API_KEY")
+
+        ws_url = f"{GEMINI_WS_BASE}?key={self.api_key}"
+        logger.info("Connecting Gemini Live model=%s voice=%s", self.model, self.voice_name)
+        self._ws = await websockets.connect(
+            ws_url,
+            max_size=8 * 1024 * 1024,
+            ping_interval=20,
+            ping_timeout=20,
+            open_timeout=timeout,
+        )
+
+        generation_cfg: dict[str, Any] = {
+            "responseModalities": self.response_modalities,
+        }
+        if "AUDIO" in self.response_modalities:
+            generation_cfg["speechConfig"] = {
+                "voiceConfig": {
+                    "prebuiltVoiceConfig": {
+                        "voiceName": self.voice_name,
+                    }
+                }
+            }
+
+        setup_body: dict[str, Any] = {
+            "model": f"models/{self.model}",
+            "generationConfig": generation_cfg,
+            "realtimeInputConfig": {
+                "automaticActivityDetection": {
+                    "disabled": False,
+                    "startOfSpeechSensitivity": "START_SENSITIVITY_HIGH",
+                    "endOfSpeechSensitivity": "END_SENSITIVITY_HIGH",
+                    "prefixPaddingMs": self.prefix_padding_ms,
+                    "silenceDurationMs": self.silence_duration_ms,
+                },
+                "activityHandling": "START_OF_ACTIVITY_INTERRUPTS",
+                "turnCoverage": "TURN_INCLUDES_ONLY_ACTIVITY",
+            },
+        }
+        if "AUDIO" in self.response_modalities:
+            setup_body["inputAudioTranscription"] = {}
+            setup_body["outputAudioTranscription"] = {}
+
+        if self.system_prompt:
+            setup_body["systemInstruction"] = {
+                "parts": [{"text": self.system_prompt}]
+            }
+
+        if self.function_declarations:
+            setup_body["tools"] = [{"functionDeclarations": self.function_declarations}]
+
+        self._recv_task = asyncio.create_task(self._recv_loop())
+        await self._send_json({"setup": setup_body})
+        await asyncio.wait_for(self._setup_event.wait(), timeout=timeout)
+        if self.last_error:
+            raise RuntimeError(self.last_error)
+        logger.info("Gemini Live setupComplete received")
+
+    async def _send_json(self, payload: dict[str, Any]) -> None:
+        if self._ws is None or self._closed:
+            return
+        raw = json.dumps(payload, ensure_ascii=False)
+        async with self._send_lock:
+            if self._ws is not None and not self._closed:
+                await self._ws.send(raw)
+
+    async def send_audio_pcm16(self, pcm_bytes: bytes, sample_rate: int = 16000) -> None:
+        if not pcm_bytes or not self.is_connected:
+            return
+        await self._send_json(
+            {
+                "realtimeInput": {
+                    "audio": {
+                        "mimeType": f"audio/pcm;rate={sample_rate}",
+                        "data": base64.b64encode(pcm_bytes).decode("ascii"),
+                    }
+                }
+            }
+        )
+
+    async def send_image_jpeg(self, jpeg_bytes: bytes) -> None:
+        if not jpeg_bytes or not self.is_connected:
+            return
+        await self._send_json(
+            {
+                "realtimeInput": {
+                    "video": {
+                        "mimeType": "image/jpeg",
+                        "data": base64.b64encode(jpeg_bytes).decode("ascii"),
+                    }
+                }
+            }
+        )
+
+    async def send_client_text(self, text: str, end_of_turn: bool = True) -> None:
+        if not text or not self.is_connected:
+            return
+        await self._send_json(
+            {
+                "clientContent": {
+                    "turns": [
+                        {
+                            "role": "user",
+                            "parts": [{"text": text}],
+                        }
+                    ],
+                    "turnComplete": end_of_turn,
+                }
+            }
+        )
+
+    async def send_tool_responses(self, responses: list[dict[str, Any]]) -> None:
+        if not responses or not self.is_connected:
+            return
+        await self._send_json({"toolResponse": {"functionResponses": responses}})
+
+    async def _recv_loop(self) -> None:
+        assert self._ws is not None
+        try:
+            async for raw in self._ws:
+                if isinstance(raw, bytes):
+                    raw_str = raw.decode("utf-8", errors="ignore")
+                else:
+                    raw_str = raw
+                try:
+                    msg = json.loads(raw_str)
+                except Exception:
+                    continue
+
+                if "setupComplete" in msg:
+                    self._setup_event.set()
+                    continue
+
+                if "error" in msg:
+                    err = msg["error"]
+                    self.last_error = f"Gemini error: {err}"
+                    logger.error(self.last_error)
+                    self._setup_event.set()
+                    if self.on_error:
+                        await self.on_error(self.last_error)
+                    continue
+
+                tool_call = msg.get("toolCall")
+                if isinstance(tool_call, dict):
+                    calls = tool_call.get("functionCalls") or []
+                    if calls and self.on_tool_call:
+                        await self.on_tool_call(calls)
+
+                sc = msg.get("serverContent")
+                if not isinstance(sc, dict):
+                    continue
+
+                if sc.get("interrupted") and self.on_interrupted:
+                    await self.on_interrupted()
+
+                in_trans = sc.get("inputTranscription")
+                if isinstance(in_trans, dict):
+                    txt = str(in_trans.get("text") or "").strip()
+                    if txt and self.on_input_transcript:
+                        await self.on_input_transcript(txt)
+
+                out_trans = sc.get("outputTranscription")
+                if isinstance(out_trans, dict):
+                    txt = str(out_trans.get("text") or "").strip()
+                    if txt and self.on_output_transcript:
+                        await self.on_output_transcript(txt)
+
+                model_turn = sc.get("modelTurn")
+                if isinstance(model_turn, dict):
+                    for part in model_turn.get("parts") or []:
+                        if not isinstance(part, dict):
+                            continue
+                        inline = part.get("inlineData")
+                        if isinstance(inline, dict):
+                            mime = str(inline.get("mimeType") or "")
+                            b64 = inline.get("data") or ""
+                            if mime.startswith("audio/pcm") and b64:
+                                rate = 24000
+                                if "rate=" in mime:
+                                    try:
+                                        rate = int(mime.split("rate=")[1].split(";")[0])
+                                    except Exception:
+                                        rate = 24000
+                                pcm = base64.b64decode(b64)
+                                if pcm and self.on_audio:
+                                    await self.on_audio(pcm, rate)
+                        if isinstance(part.get("text"), str) and part["text"].strip():
+                            if self.on_text:
+                                await self.on_text(part["text"].strip())
+
+                if (sc.get("turnComplete") or sc.get("generationComplete")) and self.on_turn_complete:
+                    await self.on_turn_complete()
+
+        except websockets.exceptions.ConnectionClosed as exc:
+            self.last_error = f"Gemini WS closed ({exc.code}): {exc.reason}"
+            logger.info(self.last_error)
+            self._setup_event.set()
+            if not self._closed and self.on_error and exc.code not in (1000, 1001):
+                await self.on_error(self.last_error)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self.last_error = f"Gemini recv exception: {exc}"
+            logger.exception("Gemini receive loop failed")
+            self._setup_event.set()
+            if not self._closed and self.on_error:
+                await self.on_error(self.last_error)
+
+    async def close(self) -> None:
+        self._closed = True
+        self._setup_event.set()
+        if self._recv_task is not None:
+            self._recv_task.cancel()
+            with contextlib.suppress(Exception):
+                await self._recv_task
+            self._recv_task = None
+        if self._ws is not None:
+            with contextlib.suppress(Exception):
+                await self._ws.close()
+            self._ws = None

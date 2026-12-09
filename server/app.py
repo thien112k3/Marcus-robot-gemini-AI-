@@ -1,0 +1,769 @@
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import logging
+import os
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, File, Form, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
+
+from config_store import ConfigStore
+from gemini_live import GeminiLiveSession, analyze_image_rest, list_gemini_models
+from mcp_bridge import McpBridge
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+logger = logging.getLogger("marcus_server")
+
+BASE_DIR = Path(__file__).resolve().parent
+STATIC_DIR = BASE_DIR / "static"
+
+config_store = ConfigStore()
+app = FastAPI(title="Marcus-Robot Gemini Live Server", version="1.0.0")
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+PCM_FRAME_BYTES_24K_20MS = 960  # 24000 Hz * 2 bytes * 0.020 s
+
+
+class UIHub:
+    def __init__(self) -> None:
+        self._clients: set[WebSocket] = set()
+        self._history: list[dict[str, Any]] = []
+
+    async def register(self, ws: WebSocket) -> None:
+        await ws.accept()
+        self._clients.add(ws)
+        await ws.send_text(json.dumps({"type": "history", "items": self._history[-50:]}, ensure_ascii=False))
+
+    def unregister(self, ws: WebSocket) -> None:
+        self._clients.discard(ws)
+
+    async def broadcast(self, event: dict[str, Any]) -> None:
+        event_with_ts = {"ts": int(time.time() * 1000), **event}
+        if event.get("type") in {"transcript", "status", "vision", "tool", "error"}:
+            self._history.append(event_with_ts)
+            if len(self._history) > 120:
+                self._history = self._history[-100:]
+        payload = json.dumps(event_with_ts, ensure_ascii=False)
+        dead: list[WebSocket] = []
+        for ws in list(self._clients):
+            try:
+                await ws.send_text(payload)
+            except Exception:
+                dead.append(ws)
+        for ws in dead:
+            self._clients.discard(ws)
+
+
+ui_hub = UIHub()
+
+
+class LatestImageStore:
+    def __init__(self) -> None:
+        self.jpeg_bytes: bytes = b""
+        self.question: str = ""
+        self.timestamp_ms: int = 0
+        self.analysis: str = ""
+
+    def save(self, jpeg_bytes: bytes, question: str, analysis: str = "") -> None:
+        self.jpeg_bytes = jpeg_bytes
+        self.question = question
+        self.analysis = analysis
+        self.timestamp_ms = int(time.time() * 1000)
+
+
+latest_image = LatestImageStore()
+
+
+class DeviceSession:
+    def __init__(
+        self,
+        session_id: str,
+        device_id: str,
+        client_id: str,
+        ws: WebSocket,
+        host: str,
+    ) -> None:
+        self.session_id = session_id
+        self.device_id = device_id
+        self.client_id = client_id
+        self.ws = ws
+        self.host = host
+        self.created_at = time.time()
+        self.last_activity = time.monotonic()
+
+        self._ws_send_lock = asyncio.Lock()
+        self._closed = False
+        self.speaking = False
+        self.turn_generation = 0
+        self.active_tool_calls = 0
+        self.direct_photo_in_flight = False
+
+        self.pcm_queue: asyncio.Queue[tuple[int, str, bytes]] = asyncio.Queue(maxsize=400)
+        self._pcm_remainder = bytearray()
+        self._output_subtitle_buf = ""
+        self._input_subtitle_buf = ""
+
+        self.mcp = McpBridge(self._send_mcp_payload)
+        self.gemini: GeminiLiveSession | None = None
+        self._pacer_task: asyncio.Task[None] | None = None
+        self._watchdog_task: asyncio.Task[None] | None = None
+
+    def touch(self) -> None:
+        self.last_activity = time.monotonic()
+
+    async def send_json(self, data: dict[str, Any]) -> None:
+        if self._closed:
+            return
+        raw = json.dumps(data, ensure_ascii=False)
+        async with self._ws_send_lock:
+            if not self._closed:
+                await self.ws.send_text(raw)
+
+    async def send_binary(self, data: bytes) -> None:
+        if self._closed:
+            return
+        async with self._ws_send_lock:
+            if not self._closed:
+                await self.ws.send_bytes(data)
+
+    async def _send_mcp_payload(self, payload: dict[str, Any]) -> None:
+        await self.send_json(
+            {
+                "session_id": self.session_id,
+                "type": "mcp",
+                "payload": payload,
+            }
+        )
+
+    async def handle_abort(self) -> None:
+        self.turn_generation += 1
+        self._pcm_remainder.clear()
+        self._clear_pcm_queue()
+        if self.speaking:
+            self.speaking = False
+            await self.send_json({"session_id": self.session_id, "type": "tts", "state": "stop"})
+
+    def _clear_pcm_queue(self) -> None:
+        while not self.pcm_queue.empty():
+            with contextlib.suppress(asyncio.QueueEmpty):
+                self.pcm_queue.get_nowait()
+
+    async def _on_gemini_audio(self, pcm: bytes, rate: int) -> None:
+        self.touch()
+        if not pcm:
+            return
+        gen = self.turn_generation
+        self._pcm_remainder.extend(pcm)
+        while len(self._pcm_remainder) >= PCM_FRAME_BYTES_24K_20MS:
+            frame = bytes(self._pcm_remainder[:PCM_FRAME_BYTES_24K_20MS])
+            del self._pcm_remainder[:PCM_FRAME_BYTES_24K_20MS]
+            await self._enqueue_pacer((gen, "frame", frame))
+
+    async def _enqueue_pacer(self, item: tuple[int, str, bytes]) -> None:
+        if self.pcm_queue.full():
+            with contextlib.suppress(asyncio.QueueEmpty):
+                self.pcm_queue.get_nowait()
+        await self.pcm_queue.put(item)
+
+    async def _on_gemini_interrupted(self) -> None:
+        logger.info("[%s] Gemini barge-in interrupted", self.session_id)
+        await self.handle_abort()
+
+    async def _on_gemini_turn_complete(self) -> None:
+        self.touch()
+        gen = self.turn_generation
+        if self._pcm_remainder:
+            pad_len = PCM_FRAME_BYTES_24K_20MS - len(self._pcm_remainder)
+            frame = bytes(self._pcm_remainder) + (b"\x00" * pad_len)
+            self._pcm_remainder.clear()
+            await self._enqueue_pacer((gen, "frame", frame))
+        await self._enqueue_pacer((gen, "end", b""))
+
+        if self._output_subtitle_buf.strip():
+            await ui_hub.broadcast(
+                {
+                    "type": "transcript",
+                    "role": "assistant",
+                    "text": self._output_subtitle_buf.strip(),
+                    "session_id": self.session_id,
+                }
+            )
+            self._output_subtitle_buf = ""
+
+    async def _on_gemini_input_transcript(self, text: str) -> None:
+        self.touch()
+        if self._input_subtitle_buf:
+            self._input_subtitle_buf += text
+        else:
+            self._input_subtitle_buf = text
+        clean = self._input_subtitle_buf.strip()
+        await self.send_json({"session_id": self.session_id, "type": "stt", "text": clean})
+        await ui_hub.broadcast(
+            {
+                "type": "transcript",
+                "role": "user",
+                "text": clean,
+                "partial": True,
+                "session_id": self.session_id,
+            }
+        )
+
+    async def _on_gemini_output_transcript(self, text: str) -> None:
+        self.touch()
+        self._input_subtitle_buf = ""
+        if self._output_subtitle_buf:
+            self._output_subtitle_buf += text
+        else:
+            self._output_subtitle_buf = text
+        clean = self._output_subtitle_buf.strip()
+        await self.send_json(
+            {
+                "session_id": self.session_id,
+                "type": "tts",
+                "state": "sentence_start",
+                "text": clean,
+            }
+        )
+
+    async def _on_gemini_text(self, text: str) -> None:
+        self.touch()
+        await self.send_json(
+            {
+                "session_id": self.session_id,
+                "type": "tts",
+                "state": "sentence_start",
+                "text": text,
+            }
+        )
+
+    async def _on_gemini_error(self, message: str) -> None:
+        await ui_hub.broadcast({"type": "error", "message": message, "session_id": self.session_id})
+        await self.send_json(
+            {
+                "session_id": self.session_id,
+                "type": "alert",
+                "status": "Lỗi Gemini",
+                "message": message[:120],
+                "emotion": "sad",
+            }
+        )
+
+    async def _on_gemini_tool_call(self, calls: list[dict[str, Any]]) -> None:
+        self.touch()
+        self.active_tool_calls += 1
+        try:
+            responses: list[dict[str, Any]] = []
+            for call in calls:
+                call_id = str(call.get("id") or "")
+                name = str(call.get("name") or "")
+                args = call.get("args") or {}
+                logger.info("[%s] Tool call: %s(%s)", self.session_id, name, args)
+                await ui_hub.broadcast(
+                    {
+                        "type": "tool",
+                        "name": name,
+                        "args": args,
+                        "session_id": self.session_id,
+                    }
+                )
+                try:
+                    output = await self.mcp.call_tool(name, args)
+                except Exception as exc:
+                    output = {"error": str(exc)}
+                responses.append(
+                    {
+                        "id": call_id,
+                        "name": name,
+                        "response": {"output": output},
+                    }
+                )
+            if self.gemini and self.gemini.is_connected and responses:
+                await self.gemini.send_tool_responses(responses)
+        finally:
+            self.active_tool_calls = max(0, self.active_tool_calls - 1)
+
+    async def start_services(self) -> None:
+        self._pacer_task = asyncio.create_task(self._audio_pacer_loop())
+        self._watchdog_task = asyncio.create_task(self._idle_watchdog_loop())
+
+        vision_url = f"http://{self.host}/vision/explain"
+        try:
+            await self.mcp.initialize_and_discover(vision_url=vision_url, vision_token=self.session_id)
+        except Exception as exc:
+            logger.warning("[%s] MCP discovery skipped/failed: %s", self.session_id, exc)
+
+        cfg = config_store.get()
+        if not cfg["api_key"]:
+            await self.send_json(
+                {
+                    "session_id": self.session_id,
+                    "type": "alert",
+                    "status": "Thiếu API Key",
+                    "message": "Mở http://" + self.host + " để nhập Gemini API Key",
+                    "emotion": "neutral",
+                }
+            )
+            raise RuntimeError("Missing GEMINI_API_KEY")
+
+        self.gemini = GeminiLiveSession(
+            api_key=cfg["api_key"],
+            model=cfg["live_model"],
+            voice_name=cfg["voice_name"],
+            system_prompt=cfg["system_prompt"],
+            silence_duration_ms=cfg["silence_duration_ms"],
+            prefix_padding_ms=cfg["prefix_padding_ms"],
+            function_declarations=self.mcp.gemini_function_declarations(),
+            response_modalities=["AUDIO"],
+            on_audio=self._on_gemini_audio,
+            on_input_transcript=self._on_gemini_input_transcript,
+            on_output_transcript=self._on_gemini_output_transcript,
+            on_text=self._on_gemini_text,
+            on_interrupted=self._on_gemini_interrupted,
+            on_turn_complete=self._on_gemini_turn_complete,
+            on_tool_call=self._on_gemini_tool_call,
+            on_error=self._on_gemini_error,
+        )
+        await self.gemini.connect()
+        await ui_hub.broadcast(
+            {
+                "type": "status",
+                "connected": True,
+                "session_id": self.session_id,
+                "device_id": self.device_id,
+                "tools": len(self.mcp.tools),
+                "model": cfg["live_model"],
+            }
+        )
+
+    async def _audio_pacer_loop(self) -> None:
+        burst_remaining = 0
+        try:
+            while not self._closed:
+                gen, kind, payload = await self.pcm_queue.get()
+                if gen != self.turn_generation:
+                    continue
+
+                if kind == "frame":
+                    if not self.speaking:
+                        self.speaking = True
+                        burst_remaining = 12  # ~240ms pre-fill for DMA stability
+                        await self.send_json(
+                            {"session_id": self.session_id, "type": "tts", "state": "start"}
+                        )
+                        await self.send_json(
+                            {"session_id": self.session_id, "type": "llm", "emotion": "happy"}
+                        )
+                        # Give ESP32 main task 25ms to enter kDeviceStateSpeaking before PCM arrives
+                        await asyncio.sleep(0.025)
+                        if gen != self.turn_generation or self._closed:
+                            continue
+
+                    await self.send_binary(payload)
+                    if burst_remaining > 0:
+                        burst_remaining -= 1
+                        await asyncio.sleep(0.002)
+                    else:
+                        await asyncio.sleep(0.018)
+
+                elif kind == "end":
+                    if self.speaking and gen == self.turn_generation:
+                        await asyncio.sleep(0.12)
+                        if gen == self.turn_generation:
+                            self.speaking = False
+                            await self.send_json(
+                                {"session_id": self.session_id, "type": "tts", "state": "stop"}
+                            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("[%s] Audio pacer error", self.session_id)
+
+    async def _idle_watchdog_loop(self) -> None:
+        try:
+            while not self._closed:
+                await asyncio.sleep(5.0)
+                timeout_sec = config_store.get()["idle_timeout_sec"]
+                if not self.speaking and (time.monotonic() - self.last_activity) > timeout_sec:
+                    logger.info("[%s] Idle timeout (%ds), closing channel", self.session_id, timeout_sec)
+                    await self.ws.close(code=1000, reason="Idle timeout")
+                    break
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
+
+    async def trigger_direct_capture(self) -> None:
+        self.direct_photo_in_flight = True
+        try:
+            await self.mcp.call_tool("self.camera.take_photo", {"question": ""})
+        except Exception as exc:
+            logger.warning("[%s] Direct capture failed: %s", self.session_id, exc)
+        finally:
+            self.direct_photo_in_flight = False
+
+    async def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self.mcp.cancel_all()
+        if self._pacer_task is not None:
+            self._pacer_task.cancel()
+            with contextlib.suppress(Exception):
+                await self._pacer_task
+        if self._watchdog_task is not None:
+            self._watchdog_task.cancel()
+            with contextlib.suppress(Exception):
+                await self._watchdog_task
+        if self.gemini is not None:
+            await self.gemini.close()
+        await ui_hub.broadcast({"type": "status", "connected": False, "session_id": self.session_id})
+
+
+active_sessions: dict[str, DeviceSession] = {}
+
+
+def get_target_session(token: str = "") -> DeviceSession | None:
+    clean = token.replace("Bearer ", "").strip()
+    if clean and clean in active_sessions:
+        return active_sessions[clean]
+    if active_sessions:
+        # Fallback to most recently created active session
+        return list(active_sessions.values())[-1]
+    return None
+
+
+@app.get("/")
+async def index() -> FileResponse:
+    return FileResponse(str(STATIC_DIR / "index.html"))
+
+
+@app.api_route("/ota/", methods=["GET", "POST"])
+@app.api_route("/ota", methods=["GET", "POST"])
+async def ota_endpoint(request: Request) -> JSONResponse:
+    host = request.headers.get("host") or f"127.0.0.1:{config_store.get()['port']}"
+    proto = request.headers.get("x-forwarded-proto", "http").lower()
+    ws_scheme = "wss" if proto == "https" else "ws"
+    now_ms = int(time.time() * 1000)
+    return JSONResponse(
+        {
+            "websocket": {
+                "url": f"{ws_scheme}://{host}/ws",
+                "token": "",
+                "version": 1,
+            },
+            "server_time": {
+                "timestamp": now_ms,
+                "timezone_offset": 420,
+            },
+        }
+    )
+
+
+@app.websocket("/ws")
+async def device_ws(ws: WebSocket) -> None:
+    await ws.accept()
+    host = ws.headers.get("host") or f"127.0.0.1:{config_store.get()['port']}"
+    device_id = ws.headers.get("device-id") or ws.query_params.get("device_id") or "esp32-s3-cam"
+    client_id = ws.headers.get("client-id") or ws.query_params.get("client_id") or "marcus"
+    session_id = uuid.uuid4().hex[:12]
+
+    try:
+        first_msg = await asyncio.wait_for(ws.receive(), timeout=10.0)
+        raw_text = first_msg.get("text")
+        if not raw_text:
+            await ws.close(code=1003, reason="Expected JSON hello")
+            return
+        hello = json.loads(raw_text)
+        if hello.get("type") != "hello":
+            await ws.close(code=1002, reason="First message must be hello")
+            return
+    except Exception as exc:
+        logger.warning("Failed reading hello: %s", exc)
+        with contextlib.suppress(Exception):
+            await ws.close(code=1002)
+        return
+
+    client_audio = hello.get("audio_params") or {}
+    client_format = str(client_audio.get("format") or "opus").lower()
+    if client_format != "pcm":
+        logger.warning("Client requested unsupported format=%s (expected pcm)", client_format)
+
+    session = DeviceSession(
+        session_id=session_id,
+        device_id=device_id,
+        client_id=client_id,
+        ws=ws,
+        host=host,
+    )
+    active_sessions[session_id] = session
+
+    # Reply immediately with server hello so ESP32 finishes OpenAudioChannel()
+    await session.send_json(
+        {
+            "type": "hello",
+            "transport": "websocket",
+            "session_id": session_id,
+            "audio_params": {
+                "format": "pcm" if client_format == "pcm" else "opus",
+                "sample_rate": 24000,
+                "channels": 1,
+                "frame_duration": 20,
+            },
+        }
+    )
+
+    startup_task = asyncio.create_task(session.start_services())
+
+    try:
+        while True:
+            msg = await ws.receive()
+            if msg["type"] == "websocket.disconnect":
+                break
+
+            if msg.get("bytes") is not None:
+                pcm_in = msg["bytes"]
+                session.touch()
+                if session.gemini and session.gemini.is_connected and not session.speaking:
+                    await session.gemini.send_audio_pcm16(pcm_in, sample_rate=16000)
+                continue
+
+            text_data = msg.get("text")
+            if not text_data:
+                continue
+
+            session.touch()
+            try:
+                data = json.loads(text_data)
+            except Exception:
+                continue
+
+            msg_type = data.get("type")
+            if msg_type == "mcp":
+                payload = data.get("payload")
+                if isinstance(payload, dict):
+                    session.mcp.handle_incoming_payload(payload)
+            elif msg_type == "abort":
+                logger.info("[%s] ESP32 abort speaking", session_id)
+                await session.handle_abort()
+            elif msg_type == "listen":
+                state = data.get("state")
+                if state == "detect":
+                    det_text = str(data.get("text") or "").strip()
+                    logger.info("[%s] Listen detect: %s", session_id, det_text)
+                    if det_text == "Chụp ảnh đi":
+                        asyncio.create_task(session.trigger_direct_capture())
+                    elif det_text == "Hết giờ":
+                        if session.gemini and session.gemini.is_connected:
+                            await session.gemini.send_client_text(
+                                "Hết giờ tập trung Pomodoro rồi! Hãy chúc mừng tôi ngắn gọn và nhắc tôi đứng dậy nghỉ ngơi 5 phút bằng tiếng Việt thật vui vẻ."
+                            )
+                elif state == "stop":
+                    logger.debug("[%s] Listen stop", session_id)
+            elif msg_type == "goodbye":
+                break
+
+    except WebSocketDisconnect:
+        pass
+    except Exception as exc:
+        logger.warning("[%s] WS loop ended: %s", session_id, exc)
+    finally:
+        startup_task.cancel()
+        with contextlib.suppress(Exception):
+            await startup_task
+        active_sessions.pop(session_id, None)
+        await session.close()
+
+
+@app.post("/vision/explain")
+async def vision_explain(
+    request: Request,
+    question: str = Form(""),
+    file: UploadFile = File(...),
+) -> JSONResponse:
+    jpeg_bytes = await file.read()
+    if not jpeg_bytes:
+        return JSONResponse({"success": False, "text": "Ảnh rỗng"}, status_code=400)
+
+    auth = request.headers.get("authorization", "")
+    session = get_target_session(auth)
+    cfg = config_store.get()
+    q_clean = question.strip() or "Hãy mô tả ngắn gọn đồ vật hoặc nội dung chính trong ảnh bằng tiếng Việt."
+
+    analysis_text = ""
+    if cfg["vision_mode"] == "hybrid_flash" and cfg["api_key"]:
+        try:
+            analysis_text = await analyze_image_rest(
+                api_key=cfg["api_key"],
+                vision_model=cfg["vision_model"],
+                jpeg_bytes=jpeg_bytes,
+                question=q_clean,
+            )
+        except Exception as exc:
+            logger.warning("REST vision fallback failed: %s", exc)
+
+    if session and session.gemini and session.gemini.is_connected:
+        await session.gemini.send_image_jpeg(jpeg_bytes)
+        if session.direct_photo_in_flight or session.active_tool_calls == 0:
+            prompt_msg = f"Ảnh camera vừa chụp cho yêu cầu: {q_clean}"
+            if analysis_text:
+                prompt_msg += f"\nGhi chú phân tích chi tiết: {analysis_text}\nHãy trả lời tự nhiên thật ngắn gọn bằng giọng nói."
+            else:
+                prompt_msg += "\nHãy nhìn ảnh vừa gửi và trả lời ngay bằng tiếng Việt thật ngắn gọn, tự nhiên."
+            await session.gemini.send_client_text(prompt_msg, end_of_turn=True)
+            response_text = analysis_text or "Đã gửi ảnh lên Gemini Live để phân tích."
+        else:
+            response_text = (
+                analysis_text
+                or "Ảnh camera đã được gửi trực tiếp vào Gemini Live. Hãy mô tả hoặc trả lời người dùng ngay."
+            )
+    else:
+        if not analysis_text and cfg["api_key"]:
+            try:
+                analysis_text = await analyze_image_rest(
+                    api_key=cfg["api_key"],
+                    vision_model=cfg["vision_model"],
+                    jpeg_bytes=jpeg_bytes,
+                    question=q_clean,
+                )
+            except Exception as exc:
+                analysis_text = f"Lỗi phân tích ảnh: {exc}"
+        response_text = analysis_text or "Đã nhận ảnh nhưng chưa có phiên Gemini Live đang mở."
+
+    latest_image.save(jpeg_bytes=jpeg_bytes, question=q_clean, analysis=response_text)
+    await ui_hub.broadcast(
+        {
+            "type": "vision",
+            "question": q_clean,
+            "analysis": response_text,
+            "size": len(jpeg_bytes),
+        }
+    )
+
+    return JSONResponse({"success": True, "text": response_text})
+
+
+@app.get("/api/latest-image")
+async def get_latest_image() -> Response:
+    if not latest_image.jpeg_bytes:
+        return Response(status_code=204)
+    return Response(content=latest_image.jpeg_bytes, media_type="image/jpeg")
+
+
+@app.get("/api/config")
+async def get_config() -> JSONResponse:
+    return JSONResponse(config_store.get_public())
+
+
+@app.post("/api/config")
+async def update_config(request: Request) -> JSONResponse:
+    body = await request.json()
+    if not isinstance(body, dict):
+        return JSONResponse({"error": "Invalid JSON body"}, status_code=400)
+    updated = config_store.update(body)
+    return JSONResponse(updated)
+
+
+@app.get("/api/status")
+async def get_status(request: Request) -> JSONResponse:
+    host = request.headers.get("host") or f"127.0.0.1:{config_store.get()['port']}"
+    sessions_info = [
+        {
+            "session_id": s.session_id,
+            "device_id": s.device_id,
+            "tools": [t.mcp_name for t in s.mcp.tools],
+            "gemini_connected": bool(s.gemini and s.gemini.is_connected),
+            "speaking": s.speaking,
+        }
+        for s in active_sessions.values()
+    ]
+    return JSONResponse(
+        {
+            "ota_url": f"http://{host}/ota/",
+            "ws_url": f"ws://{host}/ws",
+            "vision_url": f"http://{host}/vision/explain",
+            "connected_devices": sessions_info,
+            "latest_image_ts": latest_image.timestamp_ms,
+            "latest_image_question": latest_image.question,
+        }
+    )
+
+
+@app.get("/api/test-key")
+async def test_api_key(key: str = "") -> JSONResponse:
+    cfg = config_store.get()
+    api_key = key.strip() or cfg["api_key"]
+    if not api_key:
+        return JSONResponse({"ok": False, "error": "Chưa có Gemini API Key"}, status_code=400)
+    try:
+        models = await list_gemini_models(api_key)
+        live_models = [m["name"] for m in models if m["bidi"]]
+        return JSONResponse(
+            {
+                "ok": True,
+                "total_models": len(models),
+                "live_models": live_models,
+                "models": models[:40],
+            }
+        )
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+
+@app.post("/api/chat-text")
+async def chat_text(request: Request) -> JSONResponse:
+    body = await request.json()
+    text = str((body or {}).get("text") or "").strip()
+    if not text:
+        return JSONResponse({"ok": False, "error": "Nội dung rỗng"}, status_code=400)
+
+    session = get_target_session()
+    if session and session.gemini and session.gemini.is_connected:
+        await ui_hub.broadcast({"type": "transcript", "role": "user", "text": text, "session_id": session.session_id})
+        await session.gemini.send_client_text(text, end_of_turn=True)
+        return JSONResponse({"ok": True, "mode": "device_live"})
+
+    cfg = config_store.get()
+    if not cfg["api_key"]:
+        return JSONResponse({"ok": False, "error": "Chưa cấu hình API Key"}, status_code=400)
+
+    import httpx
+
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{cfg['vision_model']}:generateContent?key={cfg['api_key']}"
+    payload = {
+        "systemInstruction": {"parts": [{"text": cfg["system_prompt"]}]},
+        "contents": [{"role": "user", "parts": [{"text": text}]}],
+    }
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            resp = await client.post(url, json=payload)
+            resp.raise_for_status()
+            data = resp.json()
+        parts = (((data.get("candidates") or [{}])[0].get("content") or {}).get("parts")) or []
+        reply = "\n".join(p.get("text", "") for p in parts if p.get("text")).strip()
+        await ui_hub.broadcast({"type": "transcript", "role": "user", "text": text})
+        await ui_hub.broadcast({"type": "transcript", "role": "assistant", "text": reply})
+        return JSONResponse({"ok": True, "mode": "pc_rest", "reply": reply})
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+
+@app.websocket("/ws-ui")
+async def ui_websocket(ws: WebSocket) -> None:
+    await ui_hub.register(ws)
+    try:
+        while True:
+            await ws.receive_text()
+    except WebSocketDisconnect:
+        pass
+    finally:
+        ui_hub.unregister(ws)

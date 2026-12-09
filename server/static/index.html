@@ -1,0 +1,424 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Marcus-Robot • Gemini Live Control Panel</title>
+  <style>
+    :root {
+      --bg: #0b1020;
+      --panel: #131a2e;
+      --panel2: #19223c;
+      --border: #293558;
+      --text: #e6ecff;
+      --muted: #93a3c8;
+      --accent: #4f8cff;
+      --accent2: #22d3ee;
+      --ok: #10b981;
+      --warn: #f59e0b;
+      --err: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+      background: radial-gradient(circle at top right, #162244, var(--bg) 55%);
+      color: var(--text);
+      min-height: 100vh;
+    }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 16px 24px;
+      border-bottom: 1px solid var(--border);
+      background: rgba(11, 16, 32, 0.85);
+      backdrop-filter: blur(8px);
+      position: sticky;
+      top: 0;
+      z-index: 10;
+    }
+    .brand { display: flex; align-items: center; gap: 12px; }
+    .dot {
+      width: 12px; height: 12px; border-radius: 50%;
+      background: var(--err);
+      box-shadow: 0 0 12px var(--err);
+    }
+    .dot.online { background: var(--ok); box-shadow: 0 0 12px var(--ok); }
+    h1 { margin: 0; font-size: 18px; font-weight: 700; }
+    .sub { font-size: 12px; color: var(--muted); }
+    .grid {
+      display: grid;
+      grid-template-columns: 420px 1fr;
+      gap: 18px;
+      padding: 20px 24px;
+      max-width: 1380px;
+      margin: 0 auto;
+    }
+    @media (max-width: 980px) {
+      .grid { grid-template-columns: 1fr; }
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 16px 18px;
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.25);
+    }
+    .card h2 {
+      margin: 0 0 14px;
+      font-size: 15px;
+      color: var(--accent2);
+      letter-spacing: 0.3px;
+    }
+    label {
+      display: block;
+      font-size: 12px;
+      color: var(--muted);
+      margin: 10px 0 5px;
+    }
+    input, select, textarea {
+      width: 100%;
+      background: var(--panel2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 9px 11px;
+      font-size: 13px;
+      outline: none;
+    }
+    input:focus, select:focus, textarea:focus { border-color: var(--accent); }
+    textarea { resize: vertical; min-height: 82px; font-family: inherit; }
+    .row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    .btn-row { display: flex; gap: 10px; margin-top: 14px; flex-wrap: wrap; }
+    button {
+      background: linear-gradient(135deg, var(--accent), #2563eb);
+      color: #fff;
+      border: 0;
+      border-radius: 8px;
+      padding: 9px 14px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button.secondary {
+      background: var(--panel2);
+      border: 1px solid var(--border);
+      color: var(--text);
+    }
+    button:hover { opacity: 0.92; }
+    .pill {
+      display: inline-block;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      background: var(--panel2);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .status-box {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+    .stat {
+      background: var(--panel2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 12px;
+    }
+    .stat .k { font-size: 11px; color: var(--muted); }
+    .stat .v { font-size: 13px; font-weight: 600; margin-top: 3px; word-break: break-all; }
+    .right-col { display: flex; flex-direction: column; gap: 18px; }
+    .chat-log {
+      height: 350px;
+      overflow-y: auto;
+      background: #0d1324;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .msg {
+      padding: 8px 11px;
+      border-radius: 10px;
+      font-size: 13px;
+      line-height: 1.45;
+      max-width: 90%;
+      white-space: pre-wrap;
+    }
+    .msg.user { align-self: flex-end; background: #1e3a8a; }
+    .msg.assistant { align-self: flex-start; background: #1c2745; border: 1px solid #2e406d; }
+    .msg.sys { align-self: center; font-size: 12px; color: var(--muted); background: transparent; }
+    .msg.err { align-self: center; font-size: 12px; color: #fecaca; background: #450a0a; border: 1px solid #991b1b; }
+    .cam-wrap {
+      display: grid;
+      grid-template-columns: 240px 1fr;
+      gap: 14px;
+      align-items: start;
+    }
+    @media (max-width: 720px) {
+      .cam-wrap { grid-template-columns: 1fr; }
+    }
+    #latestImg {
+      width: 240px; height: 180px;
+      object-fit: cover;
+      background: #0d1324;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+    }
+    .chat-input-bar { display: flex; gap: 8px; margin-top: 10px; }
+    .toast { font-size: 12px; margin-top: 8px; min-height: 18px; color: var(--accent2); }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <div id="connDot" class="dot"></div>
+      <div>
+        <h1>Marcus-Robot • Gemini Live Server</h1>
+        <div class="sub">Direct Gemini Multimodal Live API + Raw PCM16 (20ms) + ESP32-S3-CAM</div>
+      </div>
+    </div>
+    <div id="connLabel" class="pill">Chưa có ESP32 kết nối</div>
+  </header>
+
+  <div class="grid">
+    <div class="card">
+      <h2>Cấu hình Gemini Live</h2>
+      <label>Gemini API Key (<span id="keyStatus">chưa thiết lập</span>)</label>
+      <input id="apiKey" type="password" placeholder="Dán AIza... vào đây (để trống nếu giữ key cũ)" />
+
+      <label>Model Gemini Live (WebSocket Bidirectional)</label>
+      <input id="liveModel" list="liveModelPresets" />
+      <datalist id="liveModelPresets">
+        <option value="gemini-2.5-flash-native-audio-preview-12-2025"></option>
+        <option value="gemini-2.5-flash-native-audio-latest"></option>
+        <option value="gemini-2.0-flash-live-001"></option>
+      </datalist>
+
+      <div class="row">
+        <div>
+          <label>Giọng nói (Voice)</label>
+          <select id="voiceName">
+            <option value="Aoede">Aoede (Nữ, tự nhiên)</option>
+            <option value="Puck">Puck (Nam, năng động)</option>
+            <option value="Kore">Kore (Nữ, rõ ràng)</option>
+            <option value="Charon">Charon (Nam, trầm)</option>
+            <option value="Fenrir">Fenrir (Nam, ấm)</option>
+            <option value="Zephyr">Zephyr (Nhẹ nhàng)</option>
+          </select>
+        </div>
+        <div>
+          <label>Chế độ Camera Vision</label>
+          <select id="visionMode">
+            <option value="live_direct">Live Direct (Nhanh nhất)</option>
+            <option value="hybrid_flash">Hybrid Flash (OCR/QR sắc nét)</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="row">
+        <div>
+          <label>Ngắt câu VAD (ms)</label>
+          <input id="silenceMs" type="number" min="150" max="2000" />
+        </div>
+        <div>
+          <label>Tự ngắt khi im lặng (giây)</label>
+          <input id="idleSec" type="number" min="15" max="600" />
+        </div>
+      </div>
+
+      <label>Model Vision REST (cho Hybrid Flash / Test PC)</label>
+      <input id="visionModel" />
+
+      <label>System Prompt (Tính cách Marcus)</label>
+      <textarea id="systemPrompt"></textarea>
+
+      <div class="btn-row">
+        <button onclick="saveConfig()">Lưu cấu hình</button>
+        <button class="secondary" onclick="testKey()">Kiểm tra API Key & Model</button>
+      </div>
+      <div id="cfgToast" class="toast"></div>
+    </div>
+
+    <div class="right-col">
+      <div class="card">
+        <h2>Trạng thái kết nối & Endpoint</h2>
+        <div class="status-box">
+          <div class="stat"><div class="k">OTA URL cho ESP32</div><div class="v" id="otaUrl">-</div></div>
+          <div class="stat"><div class="k">WebSocket URL</div><div class="v" id="wsUrl">-</div></div>
+          <div class="stat"><div class="k">Thiết bị & Công cụ MCP</div><div class="v" id="devInfo">Chưa kết nối</div></div>
+        </div>
+
+        <div class="chat-log" id="chatLog"></div>
+
+        <div class="chat-input-bar">
+          <input id="testPrompt" placeholder="Nhắn thử với Marcus/Gemini (gửi tới robot nếu đang kết nối, hoặc test trực tiếp trên PC)..." onkeydown="if(event.key==='Enter')sendTestText()" />
+          <button onclick="sendTestText()">Gửi</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Ảnh mới nhất từ Camera OV3660</h2>
+        <div class="cam-wrap">
+          <img id="latestImg" src="/api/latest-image" alt="Chưa có ảnh" onerror="this.style.opacity=0.35" onload="this.style.opacity=1" />
+          <div>
+            <div class="sub">Câu hỏi gần nhất:</div>
+            <div id="imgQuestion" style="margin:4px 0 10px;font-weight:600;">(Chưa chụp ảnh nào)</div>
+            <div class="sub">Phân tích:</div>
+            <div id="imgAnalysis" style="margin-top:4px;font-size:13px;color:var(--muted);">Khi bấm BOOT x1 hoặc hỏi robot "nhìn cái này xem", ảnh JPEG sẽ hiện ở đây.</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const chatLog = document.getElementById("chatLog");
+    function addLog(kind, text) {
+      const div = document.createElement("div");
+      div.className = "msg " + kind;
+      div.textContent = text;
+      chatLog.appendChild(div);
+      chatLog.scrollTop = chatLog.scrollHeight;
+    }
+
+    async function loadConfig() {
+      const res = await fetch("/api/config");
+      const cfg = await res.json();
+      document.getElementById("keyStatus").textContent = cfg.has_api_key ? cfg.api_key_masked : "CHƯA CÓ KEY";
+      document.getElementById("liveModel").value = cfg.live_model;
+      document.getElementById("visionModel").value = cfg.vision_model;
+      document.getElementById("voiceName").value = cfg.voice_name;
+      document.getElementById("visionMode").value = cfg.vision_mode;
+      document.getElementById("silenceMs").value = cfg.silence_duration_ms;
+      document.getElementById("idleSec").value = cfg.idle_timeout_sec;
+      document.getElementById("systemPrompt").value = cfg.system_prompt;
+    }
+
+    async function loadStatus() {
+      const res = await fetch("/api/status");
+      const st = await res.json();
+      document.getElementById("otaUrl").textContent = st.ota_url;
+      document.getElementById("wsUrl").textContent = st.ws_url;
+      const devs = st.connected_devices || [];
+      const dot = document.getElementById("connDot");
+      const label = document.getElementById("connLabel");
+      if (devs.length > 0) {
+        dot.classList.add("online");
+        label.textContent = `ESP32 Online (${devs[0].tools.length} MCP tools)`;
+        document.getElementById("devInfo").textContent = `${devs[0].device_id} • Gemini=${devs[0].gemini_connected ? "OK" : "Connecting"}`;
+      } else {
+        dot.classList.remove("online");
+        label.textContent = "Chưa có ESP32 kết nối";
+        document.getElementById("devInfo").textContent = "Đang chờ ESP32 gọi /ota/ hoặc /ws";
+      }
+      if (st.latest_image_ts) {
+        document.getElementById("latestImg").src = `/api/latest-image?t=${st.latest_image_ts}`;
+        document.getElementById("imgQuestion").textContent = st.latest_image_question || "-";
+      }
+    }
+
+    async function saveConfig() {
+      const toast = document.getElementById("cfgToast");
+      const payload = {
+        live_model: document.getElementById("liveModel").value.trim(),
+        vision_model: document.getElementById("visionModel").value.trim(),
+        voice_name: document.getElementById("voiceName").value,
+        vision_mode: document.getElementById("visionMode").value,
+        silence_duration_ms: parseInt(document.getElementById("silenceMs").value, 10),
+        idle_timeout_sec: parseInt(document.getElementById("idleSec").value, 10),
+        system_prompt: document.getElementById("systemPrompt").value,
+      };
+      const rawKey = document.getElementById("apiKey").value.trim();
+      if (rawKey) payload.api_key = rawKey;
+      const res = await fetch("/api/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (res.ok) {
+        document.getElementById("apiKey").value = "";
+        toast.textContent = "Đã lưu cấu hình! Phiên nói chuyện tiếp theo sẽ áp dụng ngay.";
+        await loadConfig();
+      } else {
+        toast.textContent = "Lỗi khi lưu cấu hình.";
+      }
+    }
+
+    async function testKey() {
+      const toast = document.getElementById("cfgToast");
+      toast.textContent = "Đang kiểm tra API Key với Google Gemini...";
+      const key = encodeURIComponent(document.getElementById("apiKey").value.trim());
+      const res = await fetch(`/api/test-key?key=${key}`);
+      const data = await res.json();
+      if (data.ok) {
+        toast.textContent = `Key hợp lệ! Live models: ${(data.live_models || []).join(", ") || "OK"}`;
+        const dl = document.getElementById("liveModelPresets");
+        if ((data.live_models || []).length) {
+          dl.innerHTML = data.live_models.map(m => `<option value="${m}"></option>`).join("");
+        }
+      } else {
+        toast.textContent = `Key lỗi: ${data.error}`;
+      }
+    }
+
+    async function sendTestText() {
+      const input = document.getElementById("testPrompt");
+      const text = input.value.trim();
+      if (!text) return;
+      input.value = "";
+      const res = await fetch("/api/chat-text", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text }),
+      });
+      const data = await res.json();
+      if (!data.ok) addLog("err", "Lỗi gửi tin: " + data.error);
+    }
+
+    function connectUiWs() {
+      const proto = location.protocol === "https:" ? "wss" : "ws";
+      const ws = new WebSocket(`${proto}://${location.host}/ws-ui`);
+      ws.onmessage = (ev) => {
+        const msg = JSON.parse(ev.data);
+        if (msg.type === "history") {
+          chatLog.innerHTML = "";
+          (msg.items || []).forEach(handleEvent);
+        } else {
+          handleEvent(msg);
+        }
+      };
+      ws.onclose = () => setTimeout(connectUiWs, 2000);
+    }
+
+    function handleEvent(ev) {
+      if (ev.type === "transcript") {
+        if (ev.partial) return;
+        addLog(ev.role === "user" ? "user" : "assistant", `${ev.role === "user" ? "Bạn" : "Marcus"}: ${ev.text}`);
+      } else if (ev.type === "tool") {
+        addLog("sys", `⚙ Tool: ${ev.name}(${JSON.stringify(ev.args || {})})`);
+      } else if (ev.type === "vision") {
+        document.getElementById("latestImg").src = `/api/latest-image?t=${Date.now()}`;
+        document.getElementById("imgQuestion").textContent = ev.question || "-";
+        document.getElementById("imgAnalysis").textContent = ev.analysis || "";
+        addLog("sys", `📷 Camera (${ev.size} bytes): ${ev.question}`);
+      } else if (ev.type === "status") {
+        addLog("sys", ev.connected ? `✅ ESP32 kết nối (${ev.model}, ${ev.tools} tools)` : "🔌 ESP32 đã ngắt kết nối");
+        loadStatus();
+      } else if (ev.type === "error") {
+        addLog("err", ev.message);
+      }
+    }
+
+    loadConfig();
+    loadStatus();
+    connectUiWs();
+    setInterval(loadStatus, 5000);
+  </script>
+</body>
+</html>
