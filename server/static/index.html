@@ -232,6 +232,9 @@
         </div>
       </div>
 
+      <label>Âm lượng đầu ra Gemini (Gain: <span id="gainVal">0.75</span>)</label>
+      <input id="audioGain" type="range" min="0.2" max="1.2" step="0.05" value="0.75" oninput="document.getElementById('gainVal').textContent=this.value" />
+
       <label>Model Vision REST (cho Hybrid Flash / Test PC)</label>
       <input id="visionModel" />
 
@@ -297,6 +300,9 @@
       document.getElementById("visionMode").value = cfg.vision_mode;
       document.getElementById("silenceMs").value = cfg.silence_duration_ms;
       document.getElementById("idleSec").value = cfg.idle_timeout_sec;
+      const gain = cfg.audio_gain ?? 0.75;
+      document.getElementById("audioGain").value = gain;
+      document.getElementById("gainVal").textContent = gain;
       document.getElementById("systemPrompt").value = cfg.system_prompt;
     }
 
@@ -332,6 +338,7 @@
         vision_mode: document.getElementById("visionMode").value,
         silence_duration_ms: parseInt(document.getElementById("silenceMs").value, 10),
         idle_timeout_sec: parseInt(document.getElementById("idleSec").value, 10),
+        audio_gain: parseFloat(document.getElementById("audioGain").value),
         system_prompt: document.getElementById("systemPrompt").value,
       };
       const rawKey = document.getElementById("apiKey").value.trim();

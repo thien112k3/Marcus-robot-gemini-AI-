@@ -28,6 +28,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "prefix_padding_ms": 120,
     "vision_mode": "live_direct",
     "idle_timeout_sec": 90,
+    "audio_gain": 0.75,
     "port": 8000,
 }
 
@@ -95,6 +96,11 @@ class ConfigStore:
         clean["silence_duration_ms"] = max(150, min(2000, int(clean.get("silence_duration_ms") or 350)))
         clean["prefix_padding_ms"] = max(40, min(600, int(clean.get("prefix_padding_ms") or 120)))
         clean["idle_timeout_sec"] = max(15, min(600, int(clean.get("idle_timeout_sec") or 90)))
+        try:
+            gain_val = float(clean.get("audio_gain") if clean.get("audio_gain") is not None else 0.75)
+        except (TypeError, ValueError):
+            gain_val = 0.75
+        clean["audio_gain"] = round(max(0.2, min(1.2, gain_val)), 2)
         clean["port"] = max(1, min(65535, int(clean.get("port") or 8000)))
         return clean
 

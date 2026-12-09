@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from array import array
 import contextlib
 import json
 import logging
@@ -31,7 +32,35 @@ config_store = ConfigStore()
 app = FastAPI(title="Marcus-Robot Gemini Live Server", version="1.0.0")
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
-PCM_FRAME_BYTES_24K_20MS = 960  # 24000 Hz * 2 bytes * 0.020 s
+PCM_FRAME_BYTES_24K_60MS = 2880  # 24000 Hz * 2 bytes * 0.060 s
+
+
+def _resolve_host_with_port(headers: Any, scope: dict[str, Any] | None = None) -> str:
+    raw_host = str(headers.get("host") or "").strip()
+    server_info = (scope or {}).get("server")
+    server_port = (
+        int(server_info[1])
+        if isinstance(server_info, (tuple, list)) and len(server_info) >= 2 and server_info[1]
+        else int(config_store.get()["port"])
+    )
+    if not raw_host:
+        return f"127.0.0.1:{server_port}"
+    has_port = (":" in raw_host and not raw_host.startswith("[")) or ("]:" in raw_host)
+    if not has_port and server_port not in (80, 443):
+        return f"{raw_host}:{server_port}"
+    return raw_host
+
+
+def _apply_pcm16_gain(pcm: bytes, gain: float) -> bytes:
+    if not pcm or abs(gain - 1.0) < 0.01:
+        return pcm
+    even_len = len(pcm) - (len(pcm) % 2)
+    if even_len <= 0:
+        return pcm
+    samples = array("h")
+    samples.frombytes(pcm[:even_len])
+    scaled = array("h", (max(-32768, min(32767, int(s * gain))) for s in samples))
+    return scaled.tobytes()
 
 
 class UIHub:
@@ -162,11 +191,13 @@ class DeviceSession:
         self.touch()
         if not pcm:
             return
+        gain = float(config_store.get().get("audio_gain", 0.75))
+        pcm = _apply_pcm16_gain(pcm, gain)
         gen = self.turn_generation
         self._pcm_remainder.extend(pcm)
-        while len(self._pcm_remainder) >= PCM_FRAME_BYTES_24K_20MS:
-            frame = bytes(self._pcm_remainder[:PCM_FRAME_BYTES_24K_20MS])
-            del self._pcm_remainder[:PCM_FRAME_BYTES_24K_20MS]
+        while len(self._pcm_remainder) >= PCM_FRAME_BYTES_24K_60MS:
+            frame = bytes(self._pcm_remainder[:PCM_FRAME_BYTES_24K_60MS])
+            del self._pcm_remainder[:PCM_FRAME_BYTES_24K_60MS]
             await self._enqueue_pacer((gen, "frame", frame))
 
     async def _enqueue_pacer(self, item: tuple[int, str, bytes]) -> None:
@@ -183,12 +214,13 @@ class DeviceSession:
         self.touch()
         gen = self.turn_generation
         if self._pcm_remainder:
-            pad_len = PCM_FRAME_BYTES_24K_20MS - len(self._pcm_remainder)
+            pad_len = PCM_FRAME_BYTES_24K_60MS - len(self._pcm_remainder)
             frame = bytes(self._pcm_remainder) + (b"\x00" * pad_len)
             self._pcm_remainder.clear()
             await self._enqueue_pacer((gen, "frame", frame))
         await self._enqueue_pacer((gen, "end", b""))
 
+        await self._flush_input_subtitle()
         if self._output_subtitle_buf.strip():
             await ui_hub.broadcast(
                 {
@@ -200,40 +232,43 @@ class DeviceSession:
             )
             self._output_subtitle_buf = ""
 
+    async def _flush_input_subtitle(self) -> None:
+        clean_in = self._input_subtitle_buf.strip()
+        if clean_in:
+            self._input_subtitle_buf = ""
+            await ui_hub.broadcast(
+                {
+                    "type": "transcript",
+                    "role": "user",
+                    "text": clean_in,
+                    "partial": False,
+                    "session_id": self.session_id,
+                }
+            )
+        else:
+            self._input_subtitle_buf = ""
+
     async def _on_gemini_input_transcript(self, text: str) -> None:
         self.touch()
-        if self._input_subtitle_buf:
-            self._input_subtitle_buf += text
-        else:
-            self._input_subtitle_buf = text
+        self._input_subtitle_buf += text
         clean = self._input_subtitle_buf.strip()
-        await self.send_json({"session_id": self.session_id, "type": "stt", "text": clean})
-        await ui_hub.broadcast(
-            {
-                "type": "transcript",
-                "role": "user",
-                "text": clean,
-                "partial": True,
-                "session_id": self.session_id,
-            }
-        )
+        if clean:
+            await self.send_json({"session_id": self.session_id, "type": "stt", "text": clean})
 
     async def _on_gemini_output_transcript(self, text: str) -> None:
         self.touch()
-        self._input_subtitle_buf = ""
-        if self._output_subtitle_buf:
-            self._output_subtitle_buf += text
-        else:
-            self._output_subtitle_buf = text
+        await self._flush_input_subtitle()
+        self._output_subtitle_buf += text
         clean = self._output_subtitle_buf.strip()
-        await self.send_json(
-            {
-                "session_id": self.session_id,
-                "type": "tts",
-                "state": "sentence_start",
-                "text": clean,
-            }
-        )
+        if clean:
+            await self.send_json(
+                {
+                    "session_id": self.session_id,
+                    "type": "tts",
+                    "state": "sentence_start",
+                    "text": clean,
+                }
+            )
 
     async def _on_gemini_text(self, text: str) -> None:
         self.touch()
@@ -278,7 +313,9 @@ class DeviceSession:
                 )
                 try:
                     output = await self.mcp.call_tool(name, args)
+                    logger.info("[%s] Tool call %s -> %s", self.session_id, name, output)
                 except Exception as exc:
+                    logger.warning("[%s] Tool call %s failed: %s", self.session_id, name, exc)
                     output = {"error": str(exc)}
                 responses.append(
                     {
@@ -297,6 +334,7 @@ class DeviceSession:
         self._watchdog_task = asyncio.create_task(self._idle_watchdog_loop())
 
         vision_url = f"http://{self.host}/vision/explain"
+        logger.info("[%s] Initializing MCP with vision_url=%s", self.session_id, vision_url)
         try:
             await self.mcp.initialize_and_discover(vision_url=vision_url, vision_token=self.session_id)
         except Exception as exc:
@@ -347,6 +385,7 @@ class DeviceSession:
 
     async def _audio_pacer_loop(self) -> None:
         burst_remaining = 0
+        next_send = 0.0
         try:
             while not self._closed:
                 gen, kind, payload = await self.pcm_queue.get()
@@ -356,7 +395,7 @@ class DeviceSession:
                 if kind == "frame":
                     if not self.speaking:
                         self.speaking = True
-                        burst_remaining = 12  # ~240ms pre-fill for DMA stability
+                        burst_remaining = 5  # ~300ms pre-fill for DMA stability
                         await self.send_json(
                             {"session_id": self.session_id, "type": "tts", "state": "start"}
                         )
@@ -367,17 +406,25 @@ class DeviceSession:
                         await asyncio.sleep(0.025)
                         if gen != self.turn_generation or self._closed:
                             continue
+                        next_send = time.perf_counter()
 
                     await self.send_binary(payload)
+                    now = time.perf_counter()
                     if burst_remaining > 0:
                         burst_remaining -= 1
                         await asyncio.sleep(0.002)
+                        next_send = time.perf_counter()
                     else:
-                        await asyncio.sleep(0.018)
+                        next_send += 0.058
+                        delay = next_send - now
+                        if delay < -0.25:
+                            next_send = now
+                        elif delay > 0.002:
+                            await asyncio.sleep(delay)
 
                 elif kind == "end":
                     if self.speaking and gen == self.turn_generation:
-                        await asyncio.sleep(0.12)
+                        await asyncio.sleep(0.15)
                         if gen == self.turn_generation:
                             self.speaking = False
                             await self.send_json(
@@ -450,7 +497,7 @@ async def index() -> FileResponse:
 @app.api_route("/ota/", methods=["GET", "POST"])
 @app.api_route("/ota", methods=["GET", "POST"])
 async def ota_endpoint(request: Request) -> JSONResponse:
-    host = request.headers.get("host") or f"127.0.0.1:{config_store.get()['port']}"
+    host = _resolve_host_with_port(request.headers, request.scope)
     proto = request.headers.get("x-forwarded-proto", "http").lower()
     ws_scheme = "wss" if proto == "https" else "ws"
     now_ms = int(time.time() * 1000)
@@ -472,7 +519,7 @@ async def ota_endpoint(request: Request) -> JSONResponse:
 @app.websocket("/ws")
 async def device_ws(ws: WebSocket) -> None:
     await ws.accept()
-    host = ws.headers.get("host") or f"127.0.0.1:{config_store.get()['port']}"
+    host = _resolve_host_with_port(ws.headers, ws.scope)
     device_id = ws.headers.get("device-id") or ws.query_params.get("device_id") or "esp32-s3-cam"
     client_id = ws.headers.get("client-id") or ws.query_params.get("client_id") or "marcus"
     session_id = uuid.uuid4().hex[:12]
@@ -517,7 +564,7 @@ async def device_ws(ws: WebSocket) -> None:
                 "format": "pcm" if client_format == "pcm" else "opus",
                 "sample_rate": 24000,
                 "channels": 1,
-                "frame_duration": 20,
+                "frame_duration": 60 if client_format == "pcm" else 20,
             },
         }
     )
@@ -675,7 +722,7 @@ async def update_config(request: Request) -> JSONResponse:
 
 @app.get("/api/status")
 async def get_status(request: Request) -> JSONResponse:
-    host = request.headers.get("host") or f"127.0.0.1:{config_store.get()['port']}"
+    host = _resolve_host_with_port(request.headers, request.scope)
     sessions_info = [
         {
             "session_id": s.session_id,

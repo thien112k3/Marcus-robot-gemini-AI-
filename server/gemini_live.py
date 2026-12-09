@@ -290,13 +290,13 @@ class GeminiLiveSession:
 
                 in_trans = sc.get("inputTranscription")
                 if isinstance(in_trans, dict):
-                    txt = str(in_trans.get("text") or "").strip()
+                    txt = str(in_trans.get("text") or "")
                     if txt and self.on_input_transcript:
                         await self.on_input_transcript(txt)
 
                 out_trans = sc.get("outputTranscription")
                 if isinstance(out_trans, dict):
-                    txt = str(out_trans.get("text") or "").strip()
+                    txt = str(out_trans.get("text") or "")
                     if txt and self.on_output_transcript:
                         await self.on_output_transcript(txt)
 
