@@ -26,7 +26,9 @@ LvglDisplay::LvglDisplay() {
                 LvglDisplay* display = static_cast<LvglDisplay*>(arg);
                 DisplayLockGuard lock(display);
                 lv_obj_add_flag(display->notification_label_, LV_OBJ_FLAG_HIDDEN);
-                lv_obj_remove_flag(display->status_label_, LV_OBJ_FLAG_HIDDEN);
+                if (display->status_dot_ == nullptr && display->status_label_ != nullptr) {
+                    lv_obj_remove_flag(display->status_label_, LV_OBJ_FLAG_HIDDEN);
+                }
             },
         .arg = this,
         .dispatch_method = ESP_TIMER_TASK,
@@ -143,11 +145,63 @@ LvglDisplay::~LvglDisplay() {
     }
 }
 
+void LvglDisplay::UpdateStatusDotLocked() {
+    if (status_dot_ == nullptr) {
+        return;
+    }
+    auto state = Application::GetInstance().GetDeviceState();
+    int state_int = static_cast<int>(state);
+    if (state_int == last_status_dot_state_) {
+        return;
+    }
+    last_status_dot_state_ = state_int;
+
+    if (state == kDeviceStateIdle) {
+        lv_obj_add_flag(status_dot_, LV_OBJ_FLAG_HIDDEN);
+        return;
+    }
+
+    lv_color_t dot_color = lv_color_hex(0xEF4444);
+    switch (state) {
+        case kDeviceStateListening:
+            dot_color = lv_color_hex(0x22C55E);
+            break;
+        case kDeviceStateSpeaking:
+            dot_color = lv_color_hex(0x3B82F6);
+            break;
+        case kDeviceStateStarting:
+        case kDeviceStateActivating:
+        case kDeviceStateConnecting:
+        case kDeviceStateUpgrading:
+        case kDeviceStateNotifying:
+        case kDeviceStateAudioTesting:
+            dot_color = lv_color_hex(0xF59E0B);
+            break;
+        case kDeviceStateWifiConfiguring:
+            dot_color = lv_color_hex(0xA855F7);
+            break;
+        case kDeviceStateFatalError:
+        default:
+            dot_color = lv_color_hex(0xEF4444);
+            break;
+    }
+    lv_obj_set_style_bg_color(status_dot_, dot_color, 0);
+    lv_obj_remove_flag(status_dot_, LV_OBJ_FLAG_HIDDEN);
+}
+
 void LvglDisplay::SetStatus(const char* status) {
     if (!setup_ui_called_) {
         ESP_LOGW(TAG, "SetStatus('%s') called before SetupUI() - message will be lost!", status);
     }
     DisplayLockGuard lock(this);
+    UpdateStatusDotLocked();
+    if (status_dot_ != nullptr) {
+        if (status_label_ != nullptr) {
+            lv_obj_add_flag(status_label_, LV_OBJ_FLAG_HIDDEN);
+        }
+        last_status_update_time_ = std::chrono::system_clock::now();
+        return;
+    }
     if (status_label_ == nullptr) {
         if (setup_ui_called_) {
             ESP_LOGW(TAG,
@@ -196,9 +250,10 @@ void LvglDisplay::UpdateStatusBar(bool update_all) {
     auto& board = Board::GetInstance();
     auto codec = board.GetAudioCodec();
 
-    // Update mute icon
+    // Update status dot and mute icon
     {
         DisplayLockGuard lock(this);
+        UpdateStatusDotLocked();
         if (mute_label_ == nullptr) {
             return;
         }
@@ -213,9 +268,9 @@ void LvglDisplay::UpdateStatusBar(bool update_all) {
         }
     }
 
-    // Update time — show HH:MM when idle; refresh immediately on state
-    // transitions (update_all=true) and on every minute change thereafter.
-    if (app.GetDeviceState() == kDeviceStateIdle) {
+    // Update time — in Option A (clock_label_ != nullptr), keep HH:MM white at top-left across all states;
+    // otherwise only show clock while idle.
+    if (clock_label_ != nullptr || app.GetDeviceState() == kDeviceStateIdle) {
         time_t now = time(NULL);
         struct tm* tm_now = localtime(&now);
         if (tm_now->tm_year >= 2025 - 1900) {
@@ -224,7 +279,12 @@ void LvglDisplay::UpdateStatusBar(bool update_all) {
                 last_displayed_clock_min_ = cur_min;
                 char time_str[16];
                 strftime(time_str, sizeof(time_str), "%H:%M", tm_now);
-                SetStatus(time_str);
+                if (clock_label_ != nullptr) {
+                    DisplayLockGuard lock(this);
+                    lv_label_set_text(clock_label_, time_str);
+                } else {
+                    SetStatus(time_str);
+                }
             }
         } else {
             ESP_LOGW(TAG, "System time not set (tm_year=%d)", tm_now->tm_year);

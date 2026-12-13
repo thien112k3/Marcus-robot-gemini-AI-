@@ -108,6 +108,11 @@ void LvglGif::Stop() {
 
     // Reset loop waiting state
     loop_waiting_ = false;
+    has_prev_rect_ = false;
+    dirty_x_ = 0;
+    dirty_y_ = 0;
+    dirty_w_ = gif_ ? static_cast<int32_t>(gif_->width) : 0;
+    dirty_h_ = gif_ ? static_cast<int32_t>(gif_->height) : 0;
 
     if (gif_) {
         gd_rewind(gif_);
@@ -173,6 +178,20 @@ void LvglGif::SetCompleteCallback(std::function<void()> callback) {
     complete_callback_ = std::move(callback);
 }
 
+void LvglGif::GetLastFrameArea(int32_t& x, int32_t& y, int32_t& w, int32_t& h) const {
+    if (!loaded_ || !gif_ || dirty_w_ <= 0 || dirty_h_ <= 0) {
+        x = 0;
+        y = 0;
+        w = gif_ ? static_cast<int32_t>(gif_->width) : 0;
+        h = gif_ ? static_cast<int32_t>(gif_->height) : 0;
+        return;
+    }
+    x = dirty_x_;
+    y = dirty_y_;
+    w = dirty_w_;
+    h = dirty_h_;
+}
+
 void LvglGif::NextFrame() {
     if (!loaded_ || !gif_ || !playing_) {
         return;
@@ -198,7 +217,14 @@ void LvglGif::NextFrame() {
 
     last_call_ = lv_tick_get();
 
-    // Save file position before getting next frame to detect loop
+    // Save previous frame sub-rect and file position before advancing
+    if (gif_->fw > 0 && gif_->fh > 0) {
+        prev_fx_ = gif_->fx;
+        prev_fy_ = gif_->fy;
+        prev_fw_ = gif_->fw;
+        prev_fh_ = gif_->fh;
+        has_prev_rect_ = true;
+    }
     uint32_t pos_before = gif_->f_rw_p;
 
     // Get next frame
@@ -222,10 +248,40 @@ void LvglGif::NextFrame() {
     if (loop_delay_ms_ > 0 && gif_->f_rw_p < pos_before) {
         // File position decreased, meaning GIF looped back to beginning
         // Start waiting before rendering this frame
+        has_prev_rect_ = false;
         loop_waiting_ = true;
         loop_wait_start_ = lv_tick_get();
         ESP_LOGD(TAG, "GIF completed one cycle, waiting %lu ms before next loop", loop_delay_ms_);
         return;
+    }
+
+    // Compute union dirty rect covering both disposal of previous frame and new frame
+    if (gif_->fw > 0 && gif_->fh > 0) {
+        int32_t x1 = gif_->fx;
+        int32_t y1 = gif_->fy;
+        int32_t x2 = static_cast<int32_t>(gif_->fx) + static_cast<int32_t>(gif_->fw);
+        int32_t y2 = static_cast<int32_t>(gif_->fy) + static_cast<int32_t>(gif_->fh);
+        if (has_prev_rect_) {
+            if (prev_fx_ < x1) x1 = prev_fx_;
+            if (prev_fy_ < y1) y1 = prev_fy_;
+            int32_t px2 = static_cast<int32_t>(prev_fx_) + static_cast<int32_t>(prev_fw_);
+            int32_t py2 = static_cast<int32_t>(prev_fy_) + static_cast<int32_t>(prev_fh_);
+            if (px2 > x2) x2 = px2;
+            if (py2 > y2) y2 = py2;
+        }
+        if (x1 < 0) x1 = 0;
+        if (y1 < 0) y1 = 0;
+        if (x2 > gif_->width) x2 = gif_->width;
+        if (y2 > gif_->height) y2 = gif_->height;
+        dirty_x_ = x1;
+        dirty_y_ = y1;
+        dirty_w_ = x2 - x1;
+        dirty_h_ = y2 - y1;
+    } else {
+        dirty_x_ = 0;
+        dirty_y_ = 0;
+        dirty_w_ = gif_->width;
+        dirty_h_ = gif_->height;
     }
 
     // Render current frame

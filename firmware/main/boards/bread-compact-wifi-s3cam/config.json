@@ -13,6 +13,7 @@
                 "CONFIG_OV3660_SUPPORT=y",
                 "CONFIG_LANGUAGE_VI_VN=y",
                 "CONFIG_GEMINI_PCM_LIVE_MODE=y",
+                "CONFIG_LV_DEF_REFR_PERIOD=16",
                 "CONFIG_OTA_URL=\"http://192.168.1.144:8000/ota/\""
             ]
         }

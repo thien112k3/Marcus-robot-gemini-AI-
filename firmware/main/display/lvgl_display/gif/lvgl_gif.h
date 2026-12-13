@@ -85,6 +85,11 @@ public:
      */
     void SetCompleteCallback(std::function<void()> callback);
 
+    /**
+     * Get the bounding box (dirty rect) updated by the most recent frame
+     */
+    void GetLastFrameArea(int32_t& x, int32_t& y, int32_t& w, int32_t& h) const;
+
 private:
     // GIF decoder instance
     gd_GIF* gif_;
@@ -112,6 +117,17 @@ private:
 
     // Animation completion callback (fired when loop finishes)
     std::function<void()> complete_callback_;
+
+    // Track previous & current GIF sub-rectangle for minimal dirty-rect invalidation
+    bool has_prev_rect_ = false;
+    uint16_t prev_fx_ = 0;
+    uint16_t prev_fy_ = 0;
+    uint16_t prev_fw_ = 0;
+    uint16_t prev_fh_ = 0;
+    int32_t dirty_x_ = 0;
+    int32_t dirty_y_ = 0;
+    int32_t dirty_w_ = 0;
+    int32_t dirty_h_ = 0;
     
     /**
      * Update to next frame

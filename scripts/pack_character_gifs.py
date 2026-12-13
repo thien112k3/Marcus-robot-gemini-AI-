@@ -37,9 +37,9 @@ ASSET_MAP: list[tuple[str, str]] = [
 ]
 
 TARGET_SIZE = (240, 240)
-PALETTE_COLORS = 95  # index 0..94 opaque colors, index 95 reserved for delta transparency
-TRANS_IDX = 95
-DELTA_THRESH = 12
+PALETTE_COLORS = 127  # index 0..126 opaque colors, index 127+ reserved for sentinel transparency
+TRANS_IDX = 127
+DELTA_THRESH = 6
 
 
 def optimize_gif(src_path: Path, dst_path: Path) -> tuple[int, int, bool]:
@@ -56,12 +56,11 @@ def optimize_gif(src_path: Path, dst_path: Path) -> tuple[int, int, bool]:
         frames.append(frame_rgb)
         durs.append(int(im.info.get("duration", 80) or 80))
 
-    # Build one global shared palette across sampled frames (gifdec.c requires GCT fdsz & 0x80)
-    sample_count = min(6, len(frames))
+    # Build one global shared palette across evenly spaced frames (covers blink/peak frames)
+    sample_count = min(12, len(frames))
     sample_strip = Image.new("RGB", (TARGET_SIZE[0], TARGET_SIZE[1] * sample_count))
-    step = max(1, len(frames) // sample_count)
     for idx in range(sample_count):
-        src_idx = min(idx * step, len(frames) - 1)
+        src_idx = int(idx * (len(frames) - 1) / max(1, sample_count - 1))
         sample_strip.paste(frames[src_idx], (0, idx * TARGET_SIZE[1]))
 
     pal_img = sample_strip.quantize(
@@ -69,24 +68,34 @@ def optimize_gif(src_path: Path, dst_path: Path) -> tuple[int, int, bool]:
         method=Image.Quantize.MEDIANCUT,
         dither=Image.Dither.NONE,
     )
+    raw_pal = list(pal_img.getpalette())
+    # Assign unique unused sentinel magenta shades at TRANS_IDX..255 so optimize=True never
+    # merges opaque black (0, 0, 0) pixels with TRANS_IDX.
+    raw_pal[TRANS_IDX * 3 : TRANS_IDX * 3 + 3] = [255, 0, 255]
+    for j in range(TRANS_IDX + 1, 256):
+        raw_pal[j * 3 : j * 3 + 3] = [255, (j - TRANS_IDX) % 256, 255]
+
     qframes = [f.quantize(palette=pal_img, dither=Image.Dither.NONE) for f in frames]
+    for q in qframes:
+        q.putpalette(raw_pal)
 
     # Ensure Frame 0 is 100% opaque (never uses trans_idx)
     assert max(qframes[0].getdata()) < TRANS_IDX
 
-    palette_data = pal_img.getpalette()
     trans_fill = Image.new("P", TARGET_SIZE, TRANS_IDX)
-    trans_fill.putpalette(palette_data)
+    trans_fill.putpalette(raw_pal)
 
     out_frames: list[Image.Image] = [qframes[0]]
     prev_rgb = qframes[0].convert("RGB")
 
     for k in range(1, len(qframes)):
         cur_rgb = qframes[k].convert("RGB")
-        diff = ImageChops.difference(prev_rgb, cur_rgb).convert("L")
-        mask = diff.point(lambda v: 255 if v > DELTA_THRESH else 0)
+        diff_rgb = ImageChops.difference(prev_rgb, cur_rgb)
+        r_ch, g_ch, b_ch = diff_rgb.split()
+        max_ch = ImageChops.lighter(ImageChops.lighter(r_ch, g_ch), b_ch)
+        mask = max_ch.point(lambda v: 255 if v > DELTA_THRESH else 0)
         delta = Image.composite(qframes[k], trans_fill, mask)
-        delta.putpalette(palette_data)
+        delta.putpalette(raw_pal)
         out_frames.append(delta)
         prev_rgb = Image.composite(cur_rgb, prev_rgb, mask)
 
