@@ -9,6 +9,7 @@
 #include <atomic>
 #include <functional>
 #include <memory>
+#include <string>
 
 #define PREVIEW_IMAGE_DURATION_MS 5000
 
@@ -34,6 +35,21 @@ protected:
     esp_timer_handle_t preview_timer_ = nullptr;
     std::unique_ptr<LvglImage> preview_image_cached_ = nullptr;
     bool hide_subtitle_ = false;  // Control whether to hide chat messages/subtitles
+
+    enum class EmotionPhase {
+        kNone,
+        kOut,
+        kIn,
+        kLoop,
+    };
+    EmotionPhase emotion_phase_ = EmotionPhase::kNone;
+    std::string current_emotion_;
+    std::string target_emotion_;
+    uint32_t emotion_seq_ = 0;
+    std::shared_ptr<std::atomic<bool>> alive_token_ = std::make_shared<std::atomic<bool>>(true);
+
+    bool PlayGifAssetLocked(const std::string& asset_name, bool play_once, uint32_t seq);
+    void AdvanceEmotionPhase(uint32_t seq);
 
     lv_obj_t* live_cam_overlay_ = nullptr;
     lv_obj_t* live_cam_img_ = nullptr;

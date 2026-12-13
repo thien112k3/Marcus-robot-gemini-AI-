@@ -1,5 +1,6 @@
 server/config.json
 server/.env
+deskbot cube/
 **/__pycache__/
 *.pyc
 firmware/build/

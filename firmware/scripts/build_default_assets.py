@@ -861,6 +861,14 @@ def get_emoji_collection_path(default_emoji_collection, noto_fonts_path, project
     """
     if not default_emoji_collection:
         return None
+
+    # Allow direct directory path (absolute or relative to project_root)
+    if os.path.isdir(default_emoji_collection):
+        return default_emoji_collection
+    if project_root:
+        candidate = os.path.join(project_root, default_emoji_collection)
+        if os.path.isdir(candidate):
+            return candidate
     
     # Special handling for otto-gif collection
     if default_emoji_collection == 'otto-gif':

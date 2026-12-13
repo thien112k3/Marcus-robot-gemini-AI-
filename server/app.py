@@ -16,6 +16,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from config_store import ConfigStore
+from emotion_engine import SET_ROBOT_EMOTION_TOOL_DECL, VALID_EMOTIONS, classify_emotion
 from gemini_live import GeminiLiveSession, analyze_image_rest, list_gemini_models
 from mcp_bridge import McpBridge
 
@@ -142,6 +143,10 @@ class DeviceSession:
         self._pcm_remainder = bytearray()
         self._output_subtitle_buf = ""
         self._input_subtitle_buf = ""
+        self._last_user_text = ""
+        self._last_sent_emotion = "neutral"
+        self._turn_emotion_locked = False
+        self._last_emotion_check_len = 0
 
         self.mcp = McpBridge(self._send_mcp_payload)
         self.gemini: GeminiLiveSession | None = None
@@ -175,10 +180,20 @@ class DeviceSession:
             }
         )
 
+    async def _send_emotion(self, emotion: str, force: bool = False) -> None:
+        emo = (emotion or "").strip().lower()
+        if emo not in VALID_EMOTIONS:
+            return
+        if force or emo != self._last_sent_emotion:
+            self._last_sent_emotion = emo
+            await self.send_json({"session_id": self.session_id, "type": "llm", "emotion": emo})
+
     async def handle_abort(self) -> None:
         self.turn_generation += 1
         self._pcm_remainder.clear()
         self._clear_pcm_queue()
+        self._turn_emotion_locked = False
+        self._last_emotion_check_len = 0
         if self.speaking:
             self.speaking = False
             await self.send_json({"session_id": self.session_id, "type": "tts", "state": "stop"})
@@ -223,20 +238,28 @@ class DeviceSession:
 
         await self._flush_input_subtitle()
         if self._output_subtitle_buf.strip():
+            final_text = self._output_subtitle_buf.strip()
+            if not self._turn_emotion_locked:
+                emo = classify_emotion(final_text, self._last_user_text)
+                if emo != "neutral":
+                    await self._send_emotion(emo)
             await ui_hub.broadcast(
                 {
                     "type": "transcript",
                     "role": "assistant",
-                    "text": self._output_subtitle_buf.strip(),
+                    "text": final_text,
                     "session_id": self.session_id,
                 }
             )
             self._output_subtitle_buf = ""
+        self._turn_emotion_locked = False
+        self._last_emotion_check_len = 0
 
     async def _flush_input_subtitle(self) -> None:
         clean_in = self._input_subtitle_buf.strip()
         if clean_in:
             self._input_subtitle_buf = ""
+            self._last_user_text = clean_in
             await ui_hub.broadcast(
                 {
                     "type": "transcript",
@@ -254,6 +277,7 @@ class DeviceSession:
         self._input_subtitle_buf += text
         clean = self._input_subtitle_buf.strip()
         if clean:
+            self._last_user_text = clean
             await self.send_json({"session_id": self.session_id, "type": "stt", "text": clean})
 
     async def _on_gemini_output_transcript(self, text: str) -> None:
@@ -262,6 +286,13 @@ class DeviceSession:
         self._output_subtitle_buf += text
         clean = self._output_subtitle_buf.strip()
         if clean:
+            if not self._turn_emotion_locked and len(clean) >= 12 and (
+                (len(clean) - self._last_emotion_check_len) >= 18 or self._last_sent_emotion == "neutral"
+            ):
+                self._last_emotion_check_len = len(clean)
+                emo = classify_emotion(clean, self._last_user_text)
+                if emo != "neutral":
+                    await self._send_emotion(emo)
             await self.send_json(
                 {
                     "session_id": self.session_id,
@@ -294,6 +325,11 @@ class DeviceSession:
             }
         )
 
+    async def _on_gemini_inactivity_close(self) -> None:
+        logger.info("[%s] Gemini closed due to inactivity, returning robot to standby", self.session_id)
+        with contextlib.suppress(Exception):
+            await self.ws.close(code=1000, reason="Gemini idle timeout")
+
     async def _on_gemini_tool_call(self, calls: list[dict[str, Any]]) -> None:
         self.touch()
         self.active_tool_calls += 1
@@ -312,12 +348,22 @@ class DeviceSession:
                         "session_id": self.session_id,
                     }
                 )
-                try:
-                    output = await self.mcp.call_tool(name, args)
-                    logger.info("[%s] Tool call %s -> %s", self.session_id, name, output)
-                except Exception as exc:
-                    logger.warning("[%s] Tool call %s failed: %s", self.session_id, name, exc)
-                    output = {"error": str(exc)}
+                if name == "set_robot_emotion":
+                    requested = str((args if isinstance(args, dict) else {}).get("emotion") or "neutral").strip().lower()
+                    if requested in VALID_EMOTIONS:
+                        self._turn_emotion_locked = True
+                        await self._send_emotion(requested, force=True)
+                        output: Any = {"ok": True, "emotion": requested}
+                    else:
+                        output = {"ok": False, "error": f"Unsupported emotion: {requested}"}
+                else:
+                    await self._send_emotion("thinking")
+                    try:
+                        output = await self.mcp.call_tool(name, args)
+                        logger.info("[%s] Tool call %s -> %s", self.session_id, name, output)
+                    except Exception as exc:
+                        logger.warning("[%s] Tool call %s failed: %s", self.session_id, name, exc)
+                        output = {"error": str(exc)}
                 responses.append(
                     {
                         "id": call_id,
@@ -354,6 +400,7 @@ class DeviceSession:
             )
             raise RuntimeError("Missing GEMINI_API_KEY")
 
+        all_decls = [SET_ROBOT_EMOTION_TOOL_DECL] + self.mcp.gemini_function_declarations()
         self.gemini = GeminiLiveSession(
             api_key=cfg["api_key"],
             model=cfg["live_model"],
@@ -361,7 +408,7 @@ class DeviceSession:
             system_prompt=cfg["system_prompt"],
             silence_duration_ms=cfg["silence_duration_ms"],
             prefix_padding_ms=cfg["prefix_padding_ms"],
-            function_declarations=self.mcp.gemini_function_declarations(),
+            function_declarations=all_decls,
             response_modalities=["AUDIO"],
             on_audio=self._on_gemini_audio,
             on_input_transcript=self._on_gemini_input_transcript,
@@ -371,6 +418,7 @@ class DeviceSession:
             on_turn_complete=self._on_gemini_turn_complete,
             on_tool_call=self._on_gemini_tool_call,
             on_error=self._on_gemini_error,
+            on_inactivity_close=self._on_gemini_inactivity_close,
         )
         await self.gemini.connect()
         await ui_hub.broadcast(
@@ -400,9 +448,10 @@ class DeviceSession:
                         await self.send_json(
                             {"session_id": self.session_id, "type": "tts", "state": "start"}
                         )
-                        await self.send_json(
-                            {"session_id": self.session_id, "type": "llm", "emotion": "happy"}
-                        )
+                        if not self._turn_emotion_locked and self._last_user_text:
+                            hint_emo = classify_emotion("", self._last_user_text)
+                            if hint_emo != "neutral":
+                                await self._send_emotion(hint_emo)
                         # Give ESP32 main task 25ms to enter kDeviceStateSpeaking before PCM arrives
                         await asyncio.sleep(0.025)
                         if gen != self.turn_generation or self._closed:
@@ -792,6 +841,7 @@ async def chat_text(request: Request) -> JSONResponse:
 
     session = get_target_session()
     if session and session.gemini and session.gemini.is_connected:
+        session._last_user_text = text
         await ui_hub.broadcast({"type": "transcript", "role": "user", "text": text, "session_id": session.session_id})
         await session.gemini.send_client_text(text, end_of_turn=True)
         return JSONResponse({"ok": True, "mode": "device_live"})

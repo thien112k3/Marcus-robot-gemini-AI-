@@ -322,6 +322,10 @@ MipiLcdDisplay::MipiLcdDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel
 }
 
 LcdDisplay::~LcdDisplay() {
+    if (alive_token_) {
+        alive_token_->store(false);
+    }
+    ++emotion_seq_;
     StopLiveCameraView();
     SetPreviewImage(nullptr);
 
@@ -942,9 +946,10 @@ void LcdDisplay::SetupUI() {
     lv_obj_set_style_bg_color(container_, lvgl_theme->background_color(), 0);
     lv_obj_set_style_border_color(container_, lvgl_theme->border_color(), 0);
 
-    /* Bottom layer: emoji_box_ - centered display */
+    /* Bottom layer: emoji_box_ - full-screen centered display */
     emoji_box_ = lv_obj_create(screen);
-    lv_obj_set_size(emoji_box_, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+    lv_obj_set_size(emoji_box_, LV_HOR_RES, LV_VER_RES);
+    lv_obj_set_scrollbar_mode(emoji_box_, LV_SCROLLBAR_MODE_OFF);
     lv_obj_set_style_bg_opa(emoji_box_, LV_OPA_TRANSP, 0);
     lv_obj_set_style_pad_all(emoji_box_, 0, 0);
     lv_obj_set_style_border_width(emoji_box_, 0, 0);
@@ -953,9 +958,11 @@ void LcdDisplay::SetupUI() {
     emoji_label_ = lv_label_create(emoji_box_);
     lv_obj_set_style_text_font(emoji_label_, large_icon_font, 0);
     lv_obj_set_style_text_color(emoji_label_, lvgl_theme->text_color(), 0);
+    lv_obj_center(emoji_label_);
     lv_label_set_text(emoji_label_, MATERIAL_SYMBOLS_ROBOT_2);
 
     emoji_image_ = lv_img_create(emoji_box_);
+    lv_obj_set_size(emoji_image_, LV_HOR_RES, LV_VER_RES);
     lv_obj_center(emoji_image_);
     lv_obj_add_flag(emoji_image_, LV_OBJ_FLAG_HIDDEN);
 
@@ -969,7 +976,7 @@ void LcdDisplay::SetupUI() {
     top_bar_ = lv_obj_create(screen);
     lv_obj_set_size(top_bar_, LV_HOR_RES, LV_SIZE_CONTENT);
     lv_obj_set_style_radius(top_bar_, 0, 0);
-    lv_obj_set_style_bg_opa(top_bar_, LV_OPA_50, 0);  // 50% opacity background
+    lv_obj_set_style_bg_opa(top_bar_, LV_OPA_30, 0);  // Subtle 30% opacity over full-screen character
     lv_obj_set_style_bg_color(top_bar_, lvgl_theme->background_color(), 0);
     lv_obj_set_style_border_width(top_bar_, 0, 0);
     lv_obj_set_style_pad_all(top_bar_, 0, 0);
@@ -1318,11 +1325,11 @@ void LcdDisplay::SetChatMessage(const char* role, const char* content) {
     }
     lv_anim_delete(chat_message_label_, nullptr);
     lv_label_set_text(chat_message_label_, content);
-    // Show bottom_bar_ only when there is content (and subtitle is not globally hidden)
+    // Show bottom_bar_ only when there is content and subtitle is not globally hidden
     if (bottom_bar_ != nullptr) {
-        if (content == nullptr || content[0] == '\0') {
+        if (hide_subtitle_ || content == nullptr || content[0] == '\0') {
             lv_obj_add_flag(bottom_bar_, LV_OBJ_FLAG_HIDDEN);
-        } else if (!hide_subtitle_) {
+        } else {
             lv_obj_remove_flag(bottom_bar_, LV_OBJ_FLAG_HIDDEN);
         }
     }
@@ -1361,6 +1368,144 @@ void LcdDisplay::ClearChatMessages() {
 }
 #endif
 
+namespace {
+
+struct EmotionAsyncCtx {
+    LcdDisplay* display;
+    uint32_t seq;
+    std::shared_ptr<std::atomic<bool>> alive;
+};
+
+std::string NormalizeEmotionName(const char* raw, EmojiCollection* collection) {
+    if (raw == nullptr || raw[0] == '\0' || collection == nullptr) {
+        return raw ? std::string(raw) : std::string();
+    }
+    if (collection->GetEmojiImage(raw) != nullptr) {
+        return raw;
+    }
+
+    auto has = [collection](const char* candidate) {
+        return collection->GetEmojiImage(candidate) != nullptr;
+    };
+
+    if ((strcmp(raw, "laughing") == 0 || strcmp(raw, "funny") == 0 ||
+         strcmp(raw, "excited") == 0 || strcmp(raw, "wink") == 0 ||
+         strcmp(raw, "cool") == 0 || strcmp(raw, "confident") == 0 ||
+         strcmp(raw, "delicious") == 0 || strcmp(raw, "relaxed") == 0) &&
+        has("happy")) {
+        return "happy";
+    }
+    if ((strcmp(raw, "kissy") == 0 || strcmp(raw, "silly") == 0) && has("loving")) {
+        return "loving";
+    }
+    if ((strcmp(raw, "shy") == 0 || strcmp(raw, "surprised") == 0 ||
+         strcmp(raw, "shocked") == 0) &&
+        has("embarrassed")) {
+        return "embarrassed";
+    }
+    if (strcmp(raw, "disappointed") == 0 && has("sad")) {
+        return "sad";
+    }
+    if (strcmp(raw, "annoyed") == 0 && has("angry")) {
+        return "angry";
+    }
+    if (strcmp(raw, "tired") == 0 && has("sleepy")) {
+        return "sleepy";
+    }
+    if ((strcmp(raw, "confused") == 0 || strcmp(raw, "curious") == 0) && has("thinking")) {
+        return "thinking";
+    }
+    if (strcmp(raw, "robot_2") == 0 && has("neutral")) {
+        return "neutral";
+    }
+    return raw;
+}
+
+}  // namespace
+
+bool LcdDisplay::PlayGifAssetLocked(const std::string& asset_name, bool play_once, uint32_t seq) {
+    auto emoji_collection = static_cast<LvglTheme*>(current_theme_)->emoji_collection();
+    auto image = emoji_collection != nullptr ? emoji_collection->GetEmojiImage(asset_name.c_str())
+                                             : nullptr;
+    if (image == nullptr) {
+        return false;
+    }
+
+    if (gif_controller_) {
+        gif_controller_->Stop();
+        gif_controller_.reset();
+    }
+
+    if (image->IsGif()) {
+        gif_controller_ = std::make_unique<LvglGif>(image->image_dsc());
+        if (gif_controller_->IsLoaded()) {
+            gif_controller_->SetFrameCallback(
+                [this]() { lv_image_set_src(emoji_image_, gif_controller_->image_dsc()); });
+            if (play_once) {
+                gif_controller_->SetLoopCount(1);
+                auto alive = alive_token_;
+                gif_controller_->SetCompleteCallback([this, seq, alive]() {
+                    auto* ctx = new EmotionAsyncCtx{this, seq, alive};
+                    lv_async_call(
+                        [](void* arg) {
+                            auto* ctx = static_cast<EmotionAsyncCtx*>(arg);
+                            if (ctx->alive && ctx->alive->load()) {
+                                ctx->display->AdvanceEmotionPhase(ctx->seq);
+                            }
+                            delete ctx;
+                        },
+                        ctx);
+                });
+            }
+            lv_image_set_src(emoji_image_, gif_controller_->image_dsc());
+            gif_controller_->Start();
+            emotion_uses_image_ = true;
+            ShowEmotion();
+            return true;
+        }
+        ESP_LOGE(TAG, "Failed to load GIF asset: %s", asset_name.c_str());
+        gif_controller_.reset();
+        emotion_uses_image_ = false;
+        ShowEmotion();
+        return false;
+    }
+
+    lv_image_set_src(emoji_image_, image->image_dsc());
+    emotion_uses_image_ = true;
+    ShowEmotion();
+    return true;
+}
+
+void LcdDisplay::AdvanceEmotionPhase(uint32_t seq) {
+    DisplayLockGuard lock(this);
+    if ((alive_token_ && !alive_token_->load()) || seq != emotion_seq_) {
+        return;
+    }
+
+    auto emoji_collection = static_cast<LvglTheme*>(current_theme_)->emoji_collection();
+    if (emoji_collection == nullptr || target_emotion_.empty()) {
+        return;
+    }
+
+    if (emotion_phase_ == EmotionPhase::kOut) {
+        current_emotion_ = target_emotion_;
+        std::string in_name = target_emotion_ + "_in";
+        if (emoji_collection->GetEmojiImage(in_name.c_str()) != nullptr &&
+            PlayGifAssetLocked(in_name, true, seq)) {
+            emotion_phase_ = EmotionPhase::kIn;
+            return;
+        }
+        if (PlayGifAssetLocked(target_emotion_, false, seq)) {
+            emotion_phase_ = EmotionPhase::kLoop;
+        }
+    } else if (emotion_phase_ == EmotionPhase::kIn) {
+        current_emotion_ = target_emotion_;
+        if (PlayGifAssetLocked(target_emotion_, false, seq)) {
+            emotion_phase_ = EmotionPhase::kLoop;
+        }
+    }
+}
+
 bool LcdDisplay::SetEmotion(const char* emotion) {
     if (!setup_ui_called_) {
         ESP_LOGW(TAG, "SetEmotion('%s') called before SetupUI() - emotion will not be displayed!",
@@ -1377,7 +1522,9 @@ bool LcdDisplay::SetEmotion(const char* emotion) {
     }
 
     auto emoji_collection = static_cast<LvglTheme*>(current_theme_)->emoji_collection();
-    auto image = emoji_collection != nullptr ? emoji_collection->GetEmojiImage(emotion) : nullptr;
+    std::string normalized = NormalizeEmotionName(emotion, emoji_collection.get());
+    auto image =
+        emoji_collection != nullptr ? emoji_collection->GetEmojiImage(normalized.c_str()) : nullptr;
     if (image == nullptr) {
         auto lvgl_theme = static_cast<LvglTheme*>(current_theme_);
         const char* utf8 = noto_emoji_get_utf8(emotion);
@@ -1391,6 +1538,10 @@ bool LcdDisplay::SetEmotion(const char* emotion) {
             return false;
         }
         DisplayLockGuard lock(this);
+        ++emotion_seq_;
+        emotion_phase_ = EmotionPhase::kNone;
+        current_emotion_.clear();
+        target_emotion_.clear();
         if (gif_controller_) {
             gif_controller_->Stop();
             gif_controller_.reset();
@@ -1399,47 +1550,43 @@ bool LcdDisplay::SetEmotion(const char* emotion) {
         lv_label_set_text(emoji_label_, utf8);
         emotion_uses_image_ = false;
         ShowEmotion();
-        // The glyph is this emotion's own, from noto_emoji or material_symbols, not a
-        // stand-in - so the request was honoured.
         return true;
     }
 
     DisplayLockGuard lock(this);
-    // Stop any running GIF animation in the same lock scope as setting new image
-    // to prevent LVGL from accessing freed image data between operations
-    if (gif_controller_) {
-        gif_controller_->Stop();
-        gif_controller_.reset();
+    if (normalized == target_emotion_ &&
+        (emotion_phase_ == EmotionPhase::kIn || emotion_phase_ == EmotionPhase::kLoop) &&
+        emotion_uses_image_) {
+        return true;
     }
+
+    const uint32_t seq = ++emotion_seq_;
+    std::string prev_emotion = current_emotion_;
+    EmotionPhase prev_phase = emotion_phase_;
+    target_emotion_ = normalized;
+
     bool shown = false;
-    if (image->IsGif()) {
-        // Create new GIF controller
-        gif_controller_ = std::make_unique<LvglGif>(image->image_dsc());
-
-        if (gif_controller_->IsLoaded()) {
-            // Set up frame update callback
-            gif_controller_->SetFrameCallback(
-                [this]() { lv_image_set_src(emoji_image_, gif_controller_->image_dsc()); });
-
-            // Set initial frame and start animation
-            lv_image_set_src(emoji_image_, gif_controller_->image_dsc());
-            gif_controller_->Start();
-
-            emotion_uses_image_ = true;
-            ShowEmotion();
+    if (prev_phase == EmotionPhase::kLoop && !prev_emotion.empty() &&
+        prev_emotion != target_emotion_) {
+        std::string out_name = prev_emotion + "_out";
+        if (emoji_collection->GetEmojiImage(out_name.c_str()) != nullptr &&
+            PlayGifAssetLocked(out_name, true, seq)) {
+            emotion_phase_ = EmotionPhase::kOut;
             shown = true;
-        } else {
-            // Keep a valid label fallback instead of a freed GIF descriptor.
-            ESP_LOGE(TAG, "Failed to load GIF for emotion: %s", emotion);
-            gif_controller_.reset();
-            emotion_uses_image_ = false;
-            ShowEmotion();
         }
-    } else {
-        lv_image_set_src(emoji_image_, image->image_dsc());
-        emotion_uses_image_ = true;
-        ShowEmotion();
-        shown = true;
+    }
+
+    if (!shown) {
+        current_emotion_ = target_emotion_;
+        std::string in_name = target_emotion_ + "_in";
+        if (emoji_collection->GetEmojiImage(in_name.c_str()) != nullptr &&
+            PlayGifAssetLocked(in_name, true, seq)) {
+            emotion_phase_ = EmotionPhase::kIn;
+            shown = true;
+        } else if (PlayGifAssetLocked(target_emotion_, false, seq)) {
+            emotion_phase_ = EmotionPhase::kLoop;
+            shown = true;
+        }
     }
 
 #if CONFIG_USE_WECHAT_MESSAGE_STYLE
@@ -1455,8 +1602,6 @@ bool LcdDisplay::SetEmotion(const char* emotion) {
         lv_obj_add_flag(emoji_label_, LV_OBJ_FLAG_HIDDEN);
     }
 #endif
-    // The WeChat style deliberately hides a neutral emotion. That is a choice about
-    // presentation, not a failure to honour the request, so `shown` stands as it was.
     return shown;
 }
 

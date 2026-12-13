@@ -6,6 +6,7 @@ set "PY_CMD=C:\Users\nguye\AppData\Local\Programs\Python\Python314\python.exe"
 if not exist "%PY_CMD%" set "PY_CMD=python"
 
 set "APP_BIN=%~dp0binaries\marcus_gemini_app.bin"
+set "ASSETS_BIN=%~dp0binaries\marcus_gemini_assets.bin"
 set "FULL_BIN=%~dp0binaries\marcus_gemini_full.bin"
 
 echo ============================================================
@@ -23,7 +24,7 @@ if "%COM_PORT%"=="" (
 
 echo.
 echo Chon kieu nap:
-echo   [1] Nap nhanh App-only (0x20000 - GIU NGUYEN Wi-Fi da luu) [Khuyen dung]
+echo   [1] Nap nhanh App + Chibi Assets (0x20000 + 0x800000 - GIU NGUYEN Wi-Fi) [Khuyen dung]
 echo   [2] Nap day du Full Flash (0x0 - xoa trang va cai lai tu dau)
 set /p "MODE=Chon 1 hoac 2 (mac dinh 1): "
 if "%MODE%"=="" set "MODE=1"
@@ -43,9 +44,14 @@ if "%MODE%"=="2" (
         pause
         exit /b 1
     )
+    if not exist "%ASSETS_BIN%" (
+        echo Khong tim thay file %ASSETS_BIN%
+        pause
+        exit /b 1
+    )
     echo.
-    echo Dang nap APP-ONLY (giu nguyen Wi-Fi) len %COM_PORT%...
-    "%PY_CMD%" -m esptool --chip esp32s3 --port %COM_PORT% --baud 460800 write-flash -z 0x20000 "%APP_BIN%"
+    echo Dang nap APP + CHIBI ASSETS (giu nguyen Wi-Fi) len %COM_PORT%...
+    "%PY_CMD%" -m esptool --chip esp32s3 --port %COM_PORT% --baud 460800 write-flash -z 0x20000 "%APP_BIN%" 0x800000 "%ASSETS_BIN%"
 )
 
 if errorlevel 1 (

@@ -169,6 +169,10 @@ void LvglGif::SetFrameCallback(std::function<void()> callback) {
     frame_callback_ = callback;
 }
 
+void LvglGif::SetCompleteCallback(std::function<void()> callback) {
+    complete_callback_ = std::move(callback);
+}
+
 void LvglGif::NextFrame() {
     if (!loaded_ || !gif_ || !playing_) {
         return;
@@ -206,6 +210,10 @@ void LvglGif::NextFrame() {
             lv_timer_pause(timer_);
         }
         ESP_LOGD(TAG, "GIF animation completed");
+        auto cb = complete_callback_;
+        if (cb) {
+            cb();
+        }
         return;
     }
 

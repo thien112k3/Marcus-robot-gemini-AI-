@@ -80,6 +80,11 @@ public:
      */
     void SetFrameCallback(std::function<void()> callback);
 
+    /**
+     * Set one-shot animation completion callback
+     */
+    void SetCompleteCallback(std::function<void()> callback);
+
 private:
     // GIF decoder instance
     gd_GIF* gif_;
@@ -104,6 +109,9 @@ private:
     
     // Frame update callback
     std::function<void()> frame_callback_;
+
+    // Animation completion callback (fired when loop finishes)
+    std::function<void()> complete_callback_;
     
     /**
      * Update to next frame

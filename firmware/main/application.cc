@@ -300,6 +300,10 @@ void Application::Run() {
             auto display = Board::GetInstance().GetDisplay();
             display->UpdateStatusBar();
 
+            if (GetDeviceState() == kDeviceStateIdle && clock_ticks_ == 120) {
+                display->SetEmotion("sleepy");
+            }
+
             // Print debug info every 10 seconds
             if (clock_ticks_ % 10 == 0) {
                 SystemInfo::PrintHeapStats();

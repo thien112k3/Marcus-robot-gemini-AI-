@@ -117,6 +117,7 @@ class GeminiLiveSession:
         on_turn_complete: Callable[[], Awaitable[None]] | None = None,
         on_tool_call: Callable[[list[dict[str, Any]]], Awaitable[None]] | None = None,
         on_error: Callable[[str], Awaitable[None]] | None = None,
+        on_inactivity_close: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         self.api_key = api_key
         self.model = model
@@ -135,6 +136,7 @@ class GeminiLiveSession:
         self.on_turn_complete = on_turn_complete
         self.on_tool_call = on_tool_call
         self.on_error = on_error
+        self.on_inactivity_close = on_inactivity_close
 
         self._ws: Any = None
         self._recv_task: asyncio.Task[None] | None = None
@@ -346,7 +348,11 @@ class GeminiLiveSession:
             self.last_error = f"Gemini WS closed ({exc.code}): {exc.reason}"
             logger.info(self.last_error)
             self._setup_event.set()
-            if not self._closed and self.on_error and exc.code not in (1000, 1001):
+            is_inactivity = exc.code == 1008 and "inactivity" in str(exc.reason or "").lower()
+            if is_inactivity:
+                if not self._closed and self.on_inactivity_close:
+                    await self.on_inactivity_close()
+            elif not self._closed and self.on_error and exc.code not in (1000, 1001):
                 await self.on_error(self.last_error)
         except asyncio.CancelledError:
             raise
