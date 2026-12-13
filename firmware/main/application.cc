@@ -300,7 +300,7 @@ void Application::Run() {
             auto display = Board::GetInstance().GetDisplay();
             display->UpdateStatusBar();
 
-            if (GetDeviceState() == kDeviceStateIdle && clock_ticks_ == 120) {
+            if (GetDeviceState() == kDeviceStateIdle && clock_ticks_ == 120 && !emotion_hold_) {
                 display->SetEmotion("sleepy");
             }
 
@@ -713,8 +713,18 @@ void Application::InitializeProtocol() {
             }
         } else if (strcmp(type->valuestring, "llm") == 0) {
             auto emotion = cJSON_GetObjectItem(root, "emotion");
+            auto hold = cJSON_GetObjectItem(root, "hold");
+            bool has_hold = cJSON_IsBool(hold);
+            bool hold_val = has_hold && cJSON_IsTrue(hold);
             if (cJSON_IsString(emotion)) {
-                Schedule([display, emotion_str = std::string(emotion->valuestring)]() {
+                Schedule([this, display, emotion_str = std::string(emotion->valuestring), has_hold,
+                          hold_val]() {
+                    if (has_hold) {
+                        emotion_hold_ = hold_val;
+                    }
+                    if (emotion_str == "neutral") {
+                        emotion_hold_ = false;
+                    }
                     display->SetEmotion(emotion_str.c_str());
                 });
             }
@@ -1066,20 +1076,23 @@ void Application::HandleStateChangedEvent() {
             if (last_error_message_.empty()) {
                 display->SetStatus(Lang::Strings::STANDBY);
                 display->ClearChatMessages();  // Clear messages first
-                display->SetEmotion(
-                    "neutral");  // Then set emotion (wechat mode checks child count)
+                if (!emotion_hold_) {
+                    display->SetEmotion(
+                        "neutral");  // Then set emotion (wechat mode checks child count)
+                }
             }
             audio_service_.EnableVoiceProcessing(false);
             audio_service_.EnableWakeWordDetection(true);
             break;
         case kDeviceStateConnecting:
             display->SetStatus(Lang::Strings::CONNECTING);
-            display->SetEmotion("neutral");
+            if (!emotion_hold_) {
+                display->SetEmotion("neutral");
+            }
             display->SetChatMessage("system", "");
             break;
         case kDeviceStateListening:
             display->SetStatus(Lang::Strings::LISTENING);
-            display->SetEmotion("neutral");
 
             // Make sure the audio processor is running
             if (play_popup_on_listening_ || !audio_service_.IsAudioProcessorRunning()) {

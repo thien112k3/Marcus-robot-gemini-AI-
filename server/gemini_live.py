@@ -143,6 +143,8 @@ class GeminiLiveSession:
         self._send_lock = asyncio.Lock()
         self._setup_event = asyncio.Event()
         self._closed = False
+        self._turn_completed = False
+        self._audio_streaming = False
         self.last_error: str = ""
 
     @property
@@ -220,6 +222,7 @@ class GeminiLiveSession:
     async def send_audio_pcm16(self, pcm_bytes: bytes, sample_rate: int = 16000) -> None:
         if not pcm_bytes or not self.is_connected:
             return
+        self._audio_streaming = True
         await self._send_json(
             {
                 "realtimeInput": {
@@ -248,16 +251,15 @@ class GeminiLiveSession:
     async def send_client_text(self, text: str, end_of_turn: bool = True) -> None:
         if not text or not self.is_connected:
             return
+        if self._audio_streaming:
+            self._audio_streaming = False
+            await self._send_json({"realtimeInput": {"audioStreamEnd": True}})
+        # Use realtimeInput.text so audio streaming and text chat share the same realtime timeline
+        # without triggering 1007 CONTENT_TYPE_AUDIO conflicts on native-audio models.
         await self._send_json(
             {
-                "clientContent": {
-                    "turns": [
-                        {
-                            "role": "user",
-                            "parts": [{"text": text}],
-                        }
-                    ],
-                    "turnComplete": end_of_turn,
+                "realtimeInput": {
+                    "text": text,
                 }
             }
         )
@@ -303,8 +305,10 @@ class GeminiLiveSession:
                 if not isinstance(sc, dict):
                     continue
 
-                if sc.get("interrupted") and self.on_interrupted:
-                    await self.on_interrupted()
+                if sc.get("interrupted"):
+                    self._turn_completed = False
+                    if self.on_interrupted:
+                        await self.on_interrupted()
 
                 in_trans = sc.get("inputTranscription")
                 if isinstance(in_trans, dict):
@@ -315,8 +319,10 @@ class GeminiLiveSession:
                 out_trans = sc.get("outputTranscription")
                 if isinstance(out_trans, dict):
                     txt = str(out_trans.get("text") or "")
-                    if txt and self.on_output_transcript:
-                        await self.on_output_transcript(txt)
+                    if txt:
+                        self._turn_completed = False
+                        if self.on_output_transcript:
+                            await self.on_output_transcript(txt)
 
                 model_turn = sc.get("modelTurn")
                 if isinstance(model_turn, dict):
@@ -335,14 +341,20 @@ class GeminiLiveSession:
                                     except Exception:
                                         rate = 24000
                                 pcm = base64.b64decode(b64)
-                                if pcm and self.on_audio:
-                                    await self.on_audio(pcm, rate)
+                                if pcm:
+                                    self._turn_completed = False
+                                    if self.on_audio:
+                                        await self.on_audio(pcm, rate)
                         if isinstance(part.get("text"), str) and part["text"].strip():
+                            self._turn_completed = False
                             if self.on_text:
                                 await self.on_text(part["text"].strip())
 
-                if (sc.get("turnComplete") or sc.get("generationComplete")) and self.on_turn_complete:
-                    await self.on_turn_complete()
+                if sc.get("turnComplete") or sc.get("generationComplete"):
+                    if not self._turn_completed:
+                        self._turn_completed = True
+                        if self.on_turn_complete:
+                            await self.on_turn_complete()
 
         except websockets.exceptions.ConnectionClosed as exc:
             self.last_error = f"Gemini WS closed ({exc.code}): {exc.reason}"
@@ -368,10 +380,10 @@ class GeminiLiveSession:
         self._setup_event.set()
         if self._recv_task is not None:
             self._recv_task.cancel()
-            with contextlib.suppress(Exception):
+            with contextlib.suppress(asyncio.CancelledError, Exception):
                 await self._recv_task
             self._recv_task = None
         if self._ws is not None:
-            with contextlib.suppress(Exception):
+            with contextlib.suppress(asyncio.CancelledError, Exception):
                 await self._ws.close()
             self._ws = None

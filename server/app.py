@@ -16,7 +16,15 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from config_store import ConfigStore
-from emotion_engine import SET_ROBOT_EMOTION_TOOL_DECL, VALID_EMOTIONS, classify_emotion
+from emotion_engine import (
+    SET_ROBOT_EMOTION_TOOL_DECL,
+    VALID_EMOTIONS,
+    classify_emotion,
+    dedupe_repeated_reply,
+    dedupe_transcript_append,
+    is_hold_emotion_request,
+    is_release_emotion_request,
+)
 from gemini_live import GeminiLiveSession, analyze_image_rest, list_gemini_models
 from mcp_bridge import McpBridge
 
@@ -145,13 +153,17 @@ class DeviceSession:
         self._input_subtitle_buf = ""
         self._last_user_text = ""
         self._last_sent_emotion = "neutral"
+        self._pinned_emotion: str | None = None
         self._turn_emotion_locked = False
         self._last_emotion_check_len = 0
+        self._text_send_until = 0.0
+        self._reconnecting_gemini = False
 
         self.mcp = McpBridge(self._send_mcp_payload)
         self.gemini: GeminiLiveSession | None = None
         self._pacer_task: asyncio.Task[None] | None = None
         self._watchdog_task: asyncio.Task[None] | None = None
+        self._reconnect_task: asyncio.Task[None] | None = None
 
     def touch(self) -> None:
         self.last_activity = time.monotonic()
@@ -180,13 +192,23 @@ class DeviceSession:
             }
         )
 
-    async def _send_emotion(self, emotion: str, force: bool = False) -> None:
+    async def _send_emotion(self, emotion: str, force: bool = False, hold: bool | None = None) -> None:
         emo = (emotion or "").strip().lower()
         if emo not in VALID_EMOTIONS:
             return
+        effective_hold = (self._pinned_emotion is not None) if hold is None else bool(hold)
+        if emo == "neutral" and not effective_hold:
+            self._pinned_emotion = None
         if force or emo != self._last_sent_emotion:
             self._last_sent_emotion = emo
-            await self.send_json({"session_id": self.session_id, "type": "llm", "emotion": emo})
+            await self.send_json(
+                {
+                    "session_id": self.session_id,
+                    "type": "llm",
+                    "emotion": emo,
+                    "hold": effective_hold,
+                }
+            )
 
     async def handle_abort(self) -> None:
         self.turn_generation += 1
@@ -238,11 +260,15 @@ class DeviceSession:
 
         await self._flush_input_subtitle()
         if self._output_subtitle_buf.strip():
-            final_text = self._output_subtitle_buf.strip()
-            if not self._turn_emotion_locked:
+            final_text = dedupe_repeated_reply(self._output_subtitle_buf)
+            if self._pinned_emotion is not None:
+                if not self._turn_emotion_locked and is_release_emotion_request(self._last_user_text):
+                    self._pinned_emotion = None
+                    await self._send_emotion("neutral", force=True, hold=False)
+            elif not self._turn_emotion_locked:
                 emo = classify_emotion(final_text, self._last_user_text)
                 if emo != "neutral":
-                    await self._send_emotion(emo)
+                    await self._send_emotion(emo, hold=False)
             await ui_hub.broadcast(
                 {
                     "type": "transcript",
@@ -283,16 +309,16 @@ class DeviceSession:
     async def _on_gemini_output_transcript(self, text: str) -> None:
         self.touch()
         await self._flush_input_subtitle()
-        self._output_subtitle_buf += text
+        self._output_subtitle_buf = dedupe_transcript_append(self._output_subtitle_buf, text)
         clean = self._output_subtitle_buf.strip()
         if clean:
-            if not self._turn_emotion_locked and len(clean) >= 12 and (
+            if self._pinned_emotion is None and not self._turn_emotion_locked and len(clean) >= 12 and (
                 (len(clean) - self._last_emotion_check_len) >= 18 or self._last_sent_emotion == "neutral"
             ):
                 self._last_emotion_check_len = len(clean)
                 emo = classify_emotion(clean, self._last_user_text)
                 if emo != "neutral":
-                    await self._send_emotion(emo)
+                    await self._send_emotion(emo, hold=False)
             await self.send_json(
                 {
                     "session_id": self.session_id,
@@ -314,6 +340,13 @@ class DeviceSession:
         )
 
     async def _on_gemini_error(self, message: str) -> None:
+        recoverable = any(code in message for code in ("(1007)", "(1006)", "(1011)"))
+        if recoverable and not self._closed:
+            if not self._reconnecting_gemini:
+                logger.warning("[%s] Recoverable Gemini error, reconnecting: %s", self.session_id, message)
+                self._reconnecting_gemini = True
+                self._reconnect_task = asyncio.create_task(self._reconnect_gemini_session(message))
+            return
         await ui_hub.broadcast({"type": "error", "message": message, "session_id": self.session_id})
         await self.send_json(
             {
@@ -324,6 +357,28 @@ class DeviceSession:
                 "emotion": "sad",
             }
         )
+
+    async def _reconnect_gemini_session(self, reason: str) -> None:
+        try:
+            if self._closed:
+                return
+            if self.gemini is not None:
+                await self.gemini.close()
+                self.gemini = None
+            cfg = config_store.get()
+            all_decls = [SET_ROBOT_EMOTION_TOOL_DECL] + self.mcp.gemini_function_declarations()
+            self.gemini = self._build_gemini_session(cfg, all_decls)
+            await self.gemini.connect()
+            logger.info("[%s] Gemini Live reconnected automatically after: %s", self.session_id, reason)
+            if self._pinned_emotion:
+                await self._send_emotion(self._pinned_emotion, force=True, hold=True)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("[%s] Auto-reconnect failed: %s", self.session_id, exc)
+            await ui_hub.broadcast({"type": "error", "message": f"{reason} (reconnect failed: {exc})", "session_id": self.session_id})
+        finally:
+            self._reconnecting_gemini = False
 
     async def _on_gemini_inactivity_close(self) -> None:
         logger.info("[%s] Gemini closed due to inactivity, returning robot to standby", self.session_id)
@@ -349,15 +404,27 @@ class DeviceSession:
                     }
                 )
                 if name == "set_robot_emotion":
-                    requested = str((args if isinstance(args, dict) else {}).get("emotion") or "neutral").strip().lower()
+                    args_dict = args if isinstance(args, dict) else {}
+                    requested = str(args_dict.get("emotion") or "neutral").strip().lower()
+                    hold_arg = args_dict.get("hold")
                     if requested in VALID_EMOTIONS:
+                        if requested == "neutral" or hold_arg is False:
+                            self._pinned_emotion = None
+                        elif hold_arg is True or is_hold_emotion_request(self._last_user_text):
+                            self._pinned_emotion = requested
                         self._turn_emotion_locked = True
-                        await self._send_emotion(requested, force=True)
-                        output: Any = {"ok": True, "emotion": requested}
+                        await self._send_emotion(requested, force=True, hold=(self._pinned_emotion is not None))
+                        output: Any = {
+                            "ok": True,
+                            "emotion": requested,
+                            "holding": self._pinned_emotion is not None,
+                            "instruction": "Reply concisely ONCE in Vietnamese without repeating.",
+                        }
                     else:
                         output = {"ok": False, "error": f"Unsupported emotion: {requested}"}
                 else:
-                    await self._send_emotion("thinking")
+                    if self._pinned_emotion is None:
+                        await self._send_emotion("thinking", hold=False)
                     try:
                         output = await self.mcp.call_tool(name, args)
                         logger.info("[%s] Tool call %s -> %s", self.session_id, name, output)
@@ -375,6 +442,27 @@ class DeviceSession:
                 await self.gemini.send_tool_responses(responses)
         finally:
             self.active_tool_calls = max(0, self.active_tool_calls - 1)
+
+    def _build_gemini_session(self, cfg: dict[str, Any], all_decls: list[dict[str, Any]]) -> GeminiLiveSession:
+        return GeminiLiveSession(
+            api_key=cfg["api_key"],
+            model=cfg["live_model"],
+            voice_name=cfg["voice_name"],
+            system_prompt=cfg["system_prompt"],
+            silence_duration_ms=cfg["silence_duration_ms"],
+            prefix_padding_ms=cfg["prefix_padding_ms"],
+            function_declarations=all_decls,
+            response_modalities=["AUDIO"],
+            on_audio=self._on_gemini_audio,
+            on_input_transcript=self._on_gemini_input_transcript,
+            on_output_transcript=self._on_gemini_output_transcript,
+            on_text=self._on_gemini_text,
+            on_interrupted=self._on_gemini_interrupted,
+            on_turn_complete=self._on_gemini_turn_complete,
+            on_tool_call=self._on_gemini_tool_call,
+            on_error=self._on_gemini_error,
+            on_inactivity_close=self._on_gemini_inactivity_close,
+        )
 
     async def start_services(self) -> None:
         self._pacer_task = asyncio.create_task(self._audio_pacer_loop())
@@ -401,25 +489,7 @@ class DeviceSession:
             raise RuntimeError("Missing GEMINI_API_KEY")
 
         all_decls = [SET_ROBOT_EMOTION_TOOL_DECL] + self.mcp.gemini_function_declarations()
-        self.gemini = GeminiLiveSession(
-            api_key=cfg["api_key"],
-            model=cfg["live_model"],
-            voice_name=cfg["voice_name"],
-            system_prompt=cfg["system_prompt"],
-            silence_duration_ms=cfg["silence_duration_ms"],
-            prefix_padding_ms=cfg["prefix_padding_ms"],
-            function_declarations=all_decls,
-            response_modalities=["AUDIO"],
-            on_audio=self._on_gemini_audio,
-            on_input_transcript=self._on_gemini_input_transcript,
-            on_output_transcript=self._on_gemini_output_transcript,
-            on_text=self._on_gemini_text,
-            on_interrupted=self._on_gemini_interrupted,
-            on_turn_complete=self._on_gemini_turn_complete,
-            on_tool_call=self._on_gemini_tool_call,
-            on_error=self._on_gemini_error,
-            on_inactivity_close=self._on_gemini_inactivity_close,
-        )
+        self.gemini = self._build_gemini_session(cfg, all_decls)
         await self.gemini.connect()
         await ui_hub.broadcast(
             {
@@ -448,10 +518,10 @@ class DeviceSession:
                         await self.send_json(
                             {"session_id": self.session_id, "type": "tts", "state": "start"}
                         )
-                        if not self._turn_emotion_locked and self._last_user_text:
+                        if not self._turn_emotion_locked and self._pinned_emotion is None and self._last_user_text:
                             hint_emo = classify_emotion("", self._last_user_text)
                             if hint_emo != "neutral":
-                                await self._send_emotion(hint_emo)
+                                await self._send_emotion(hint_emo, hold=False)
                         # Give ESP32 main task 25ms to enter kDeviceStateSpeaking before PCM arrives
                         await asyncio.sleep(0.025)
                         if gen != self.turn_generation or self._closed:
@@ -514,13 +584,17 @@ class DeviceSession:
             return
         self._closed = True
         self.mcp.cancel_all()
+        if self._reconnect_task is not None:
+            self._reconnect_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self._reconnect_task
         if self._pacer_task is not None:
             self._pacer_task.cancel()
-            with contextlib.suppress(Exception):
+            with contextlib.suppress(asyncio.CancelledError, Exception):
                 await self._pacer_task
         if self._watchdog_task is not None:
             self._watchdog_task.cancel()
-            with contextlib.suppress(Exception):
+            with contextlib.suppress(asyncio.CancelledError, Exception):
                 await self._watchdog_task
         if self.gemini is not None:
             await self.gemini.close()
@@ -631,7 +705,13 @@ async def device_ws(ws: WebSocket) -> None:
             if msg.get("bytes") is not None:
                 pcm_in = msg["bytes"]
                 session.touch()
-                if session.gemini and session.gemini.is_connected and not session.speaking:
+                if (
+                    session.gemini
+                    and session.gemini.is_connected
+                    and not session.speaking
+                    and session.active_tool_calls == 0
+                    and time.monotonic() >= session._text_send_until
+                ):
                     await session.gemini.send_audio_pcm16(pcm_in, sample_rate=16000)
                 continue
 
@@ -676,7 +756,7 @@ async def device_ws(ws: WebSocket) -> None:
         logger.warning("[%s] WS loop ended: %s", session_id, exc)
     finally:
         startup_task.cancel()
-        with contextlib.suppress(Exception):
+        with contextlib.suppress(asyncio.CancelledError, Exception):
             await startup_task
         active_sessions.pop(session_id, None)
         await session.close()
@@ -842,6 +922,7 @@ async def chat_text(request: Request) -> JSONResponse:
     session = get_target_session()
     if session and session.gemini and session.gemini.is_connected:
         session._last_user_text = text
+        session._text_send_until = time.monotonic() + 1.0
         await ui_hub.broadcast({"type": "transcript", "role": "user", "text": text, "session_id": session.session_id})
         await session.gemini.send_client_text(text, end_of_turn=True)
         return JSONResponse({"ok": True, "mode": "device_live"})
