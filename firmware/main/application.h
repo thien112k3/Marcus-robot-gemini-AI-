@@ -160,6 +160,7 @@ private:
     bool emotion_hold_ = false;  // Keep current expression across listening/idle transitions until released
     std::string active_emotion_ = "neutral";
     bool startup_greeting_played_ = false;
+    std::atomic<bool> pending_speaking_{false};
     int clock_ticks_ = 0;
     TaskHandle_t activation_task_handle_ = nullptr;
 

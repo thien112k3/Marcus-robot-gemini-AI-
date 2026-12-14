@@ -133,13 +133,13 @@ void AudioService::Start() {
         "audio_input", 2048 * 3, this, 8, &audio_input_task_handle_, 0);
 
     /* Start the audio output task */
-    xTaskCreate(
+    xTaskCreatePinnedToCore(
         [](void* arg) {
             AudioService* audio_service = (AudioService*)arg;
             audio_service->AudioOutputTask();
             vTaskDelete(NULL);
         },
-        "audio_output", 2048 * 2, this, 4, &audio_output_task_handle_);
+        "audio_output", 2048 * 2, this, 6, &audio_output_task_handle_, 1);
 #else
     /* Start the audio input task */
     xTaskCreate(
@@ -157,7 +157,7 @@ void AudioService::Start() {
             audio_service->AudioOutputTask();
             vTaskDelete(NULL);
         },
-        "audio_output", 2048, this, 4, &audio_output_task_handle_);
+        "audio_output", 2048, this, 6, &audio_output_task_handle_);
 #endif
 
     /* Start the opus codec task */
@@ -167,7 +167,7 @@ void AudioService::Start() {
             audio_service->OpusCodecTask();
             vTaskDelete(NULL);
         },
-        "opus_codec", 2048 * 12, this, 2, &opus_codec_task_handle_);
+        "opus_codec", 2048 * 12, this, 5, &opus_codec_task_handle_);
 }
 
 void AudioService::Stop() {
@@ -180,6 +180,7 @@ void AudioService::Stop() {
     {
         std::lock_guard<std::mutex> lock(audio_queue_mutex_);
         ++playback_generation_;
+        playback_primed_ = false;
         audio_encode_queue_.clear();
         audio_decode_queue_.clear();
         audio_playback_queue_.clear();
@@ -330,6 +331,18 @@ void AudioService::AudioOutputTask() {
             lock, [this]() { return !audio_playback_queue_.empty() || service_stopped_.load(); });
         if (service_stopped_.load()) {
             break;
+        }
+        if (!playback_primed_ && raw_pcm_tx_.load()) {
+            audio_queue_cv_.wait_for(lock, std::chrono::milliseconds(140), [this]() {
+                return service_stopped_.load() || audio_playback_queue_.size() >= 3;
+            });
+            if (service_stopped_.load()) {
+                break;
+            }
+            if (audio_playback_queue_.empty()) {
+                continue;
+            }
+            playback_primed_ = true;
         }
 
         auto task = std::move(audio_playback_queue_.front());
@@ -841,6 +854,7 @@ void AudioService::ResetDecoder() {
     {
         std::lock_guard<std::mutex> lock(audio_queue_mutex_);
         ++playback_generation_;
+        playback_primed_ = false;
         std::unique_lock<std::mutex> decoder_lock(decoder_mutex_);
         if (opus_decoder_ != nullptr) {
             esp_opus_dec_reset(opus_decoder_);
@@ -868,6 +882,7 @@ bool AudioService::MarkPlaybackDrainedLocked() {
         return false;
     }
     playback_drained_notified_ = true;
+    playback_primed_ = false;
     return true;
 }
 

@@ -85,8 +85,13 @@ NoAudioCodecSimplex::NoAudioCodecSimplex(int input_sample_rate, int output_sampl
     i2s_chan_config_t chan_cfg = {
         .id = XIAOZHI_I2S_PORT(0),
         .role = I2S_ROLE_MASTER,
+#ifdef CONFIG_GEMINI_PCM_LIVE_MODE
+        .dma_desc_num = 8,
+        .dma_frame_num = 360,
+#else
         .dma_desc_num = AUDIO_CODEC_DMA_DESC_NUM,
         .dma_frame_num = AUDIO_CODEC_DMA_FRAME_NUM,
+#endif
         .auto_clear_after_cb = true,
         .auto_clear_before_cb = false,
         .intr_priority = 0,
@@ -135,6 +140,8 @@ NoAudioCodecSimplex::NoAudioCodecSimplex(int input_sample_rate, int output_sampl
 
     // Create a new channel for MIC
     chan_cfg.id = XIAOZHI_I2S_PORT(1);
+    chan_cfg.dma_desc_num = AUDIO_CODEC_DMA_DESC_NUM;
+    chan_cfg.dma_frame_num = AUDIO_CODEC_DMA_FRAME_NUM;
     ESP_ERROR_CHECK(i2s_new_channel(&chan_cfg, nullptr, &rx_handle_));
     std_cfg.clk_cfg.sample_rate_hz = (uint32_t)input_sample_rate_;
     std_cfg.gpio_cfg.bclk = mic_sck;
@@ -154,8 +161,13 @@ NoAudioCodecSimplex::NoAudioCodecSimplex(int input_sample_rate, int output_sampl
     i2s_chan_config_t chan_cfg = {
         .id = XIAOZHI_I2S_PORT(0),
         .role = I2S_ROLE_MASTER,
+#ifdef CONFIG_GEMINI_PCM_LIVE_MODE
+        .dma_desc_num = 8,
+        .dma_frame_num = 360,
+#else
         .dma_desc_num = AUDIO_CODEC_DMA_DESC_NUM,
         .dma_frame_num = AUDIO_CODEC_DMA_FRAME_NUM,
+#endif
         .auto_clear_after_cb = true,
         .auto_clear_before_cb = false,
         .intr_priority = 0,
@@ -204,6 +216,8 @@ NoAudioCodecSimplex::NoAudioCodecSimplex(int input_sample_rate, int output_sampl
 
     // Create a new channel for MIC
     chan_cfg.id = XIAOZHI_I2S_PORT(1);
+    chan_cfg.dma_desc_num = AUDIO_CODEC_DMA_DESC_NUM;
+    chan_cfg.dma_frame_num = AUDIO_CODEC_DMA_FRAME_NUM;
     ESP_ERROR_CHECK(i2s_new_channel(&chan_cfg, nullptr, &rx_handle_));
     std_cfg.clk_cfg.sample_rate_hz = (uint32_t)input_sample_rate_;
     std_cfg.slot_cfg.slot_mask = mic_slot_mask;

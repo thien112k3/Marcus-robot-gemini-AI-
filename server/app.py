@@ -156,7 +156,7 @@ class DeviceSession:
         self.active_tool_calls = 0
         self.direct_photo_in_flight = False
 
-        self.pcm_queue: asyncio.Queue[tuple[int, str, bytes]] = asyncio.Queue(maxsize=400)
+        self.pcm_queue: asyncio.Queue[tuple[int, str, bytes]] = asyncio.Queue(maxsize=4000)
         self._pcm_remainder = bytearray()
         self._output_subtitle_buf = ""
         self._input_subtitle_buf = ""
@@ -260,9 +260,6 @@ class DeviceSession:
             await self._enqueue_pacer((gen, "frame", frame))
 
     async def _enqueue_pacer(self, item: tuple[int, str, bytes]) -> None:
-        if self.pcm_queue.full():
-            with contextlib.suppress(asyncio.QueueEmpty):
-                self.pcm_queue.get_nowait()
         await self.pcm_queue.put(item)
 
     async def _on_gemini_interrupted(self) -> None:
@@ -544,7 +541,7 @@ class DeviceSession:
                 if kind == "frame":
                     if not self.speaking:
                         self.speaking = True
-                        burst_remaining = 5  # ~300ms pre-fill for DMA stability
+                        burst_remaining = 4  # 1 lead-in silence + 4 frames (~300ms) pre-fill for DMA stability
                         await self.send_json(
                             {"session_id": self.session_id, "type": "tts", "state": "start"}
                         )
@@ -558,8 +555,13 @@ class DeviceSession:
                                     await self._send_emotion(hint_emo, hold=False)
                                 elif self._last_sent_emotion != "neutral":
                                     await self._send_emotion("neutral", hold=False)
-                        # Give ESP32 main task 25ms to enter kDeviceStateSpeaking before PCM arrives
-                        await asyncio.sleep(0.025)
+                        # Give ESP32 main task 100ms to wake I2S TX and update emotion before PCM arrives
+                        await asyncio.sleep(0.10)
+                        if gen != self.turn_generation or self._closed:
+                            continue
+                        # Send 1 silent 60ms lead-in frame so MAX98357A wakes before the first syllable
+                        await self.send_binary(b"\x00" * PCM_FRAME_BYTES_24K_60MS)
+                        await asyncio.sleep(0.008)
                         if gen != self.turn_generation or self._closed:
                             continue
                         next_send = time.perf_counter()
@@ -568,19 +570,20 @@ class DeviceSession:
                     now = time.perf_counter()
                     if burst_remaining > 0:
                         burst_remaining -= 1
-                        await asyncio.sleep(0.002)
+                        await asyncio.sleep(0.008)
                         next_send = time.perf_counter()
                     else:
-                        next_send += 0.058
+                        next_send += 0.060
                         delay = next_send - now
-                        if delay < -0.25:
+                        if delay < -0.12:
                             next_send = now
+                            await asyncio.sleep(0.004)
                         elif delay > 0.002:
                             await asyncio.sleep(delay)
 
                 elif kind == "end":
                     if self.speaking and gen == self.turn_generation:
-                        await asyncio.sleep(0.15)
+                        await asyncio.sleep(0.45)
                         if gen == self.turn_generation:
                             self.speaking = False
                             await self.send_json(
