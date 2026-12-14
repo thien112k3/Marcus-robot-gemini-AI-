@@ -30,6 +30,7 @@ CORE_TOOL_EMOTIONS: tuple[str, ...] = (
 
 SET_ROBOT_EMOTION_TOOL_DECL: dict[str, Any] = {
     "name": "set_robot_emotion",
+    "behavior": "NON_BLOCKING",
     "description": (
         "Set or hold the robot's animated facial expression on its screen. "
         "ONLY call this tool when the user explicitly asks to show, hold, change, or stop a facial expression "

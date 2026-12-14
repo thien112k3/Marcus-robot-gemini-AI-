@@ -178,6 +178,8 @@ class GeminiLiveSession:
         generation_cfg: dict[str, Any] = {
             "responseModalities": self.response_modalities,
         }
+        if "2.5" in self.model:
+            generation_cfg["thinkingConfig"] = {"thinkingBudget": 0}
         if "AUDIO" in self.response_modalities:
             generation_cfg["speechConfig"] = {
                 "voiceConfig": {

@@ -6,6 +6,7 @@ import contextlib
 import json
 import logging
 import os
+import re
 import time
 import uuid
 from pathlib import Path
@@ -44,6 +45,7 @@ app = FastAPI(title="Marcus-Robot Gemini Live Server", version="1.0.0")
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 PCM_FRAME_BYTES_24K_60MS = 2880  # 24000 Hz * 2 bytes * 0.060 s
+_CTRL_TOKEN_RE = re.compile(r"<ctrl\d+>")
 _THINKING_MCP_TOOLS: frozenset[str] = frozenset(
     {
         "self__camera__take_photo",
@@ -162,6 +164,7 @@ class DeviceSession:
         self._input_subtitle_buf = ""
         self._last_user_text = ""
         self._last_sent_emotion = "neutral"
+        self._last_sent_hold = False
         self._pinned_emotion: str | None = None
         self._turn_emotion_locked = False
         self._last_emotion_check_len = 0
@@ -241,6 +244,7 @@ class DeviceSession:
         if emo == "greeting":
             # One-shot greeting wave: always send without hold, and track neutral afterwards
             self._last_sent_emotion = "neutral"
+            self._last_sent_hold = False
             await self.send_json(
                 {
                     "session_id": self.session_id,
@@ -255,8 +259,9 @@ class DeviceSession:
             self._cancel_emotion_reset()
         if emo == "neutral" and not effective_hold:
             self._pinned_emotion = None
-        if force or emo != self._last_sent_emotion:
+        if force or emo != self._last_sent_emotion or effective_hold != self._last_sent_hold:
             self._last_sent_emotion = emo
+            self._last_sent_hold = effective_hold
             await self.send_json(
                 {
                     "session_id": self.session_id,
@@ -357,6 +362,9 @@ class DeviceSession:
 
     async def _on_gemini_input_transcript(self, text: str) -> None:
         self.touch()
+        text = _CTRL_TOKEN_RE.sub("", text)
+        if not text:
+            return
         self._input_subtitle_buf += text
         clean = self._input_subtitle_buf.strip()
         if clean:
@@ -365,6 +373,9 @@ class DeviceSession:
 
     async def _on_gemini_output_transcript(self, text: str) -> None:
         self.touch()
+        text = _CTRL_TOKEN_RE.sub("", text)
+        if not text:
+            return
         await self._flush_input_subtitle()
         self._output_subtitle_buf = dedupe_transcript_append(self._output_subtitle_buf, text)
         clean = self._output_subtitle_buf.strip()
@@ -454,12 +465,13 @@ class DeviceSession:
                         elif hold_arg is True or is_hold_emotion_request(self._last_user_text):
                             self._pinned_emotion = requested
                         self._turn_emotion_locked = True
-                        await self._send_emotion(requested, force=True, hold=(self._pinned_emotion is not None))
+                        await self._send_emotion(requested, force=False, hold=(self._pinned_emotion is not None))
+                        if not self.speaking and self._pinned_emotion is None and requested != "neutral":
+                            self._schedule_emotion_reset(3.0)
                         output: Any = {
                             "ok": True,
                             "emotion": requested,
                             "holding": self._pinned_emotion is not None,
-                            "instruction": "Reply concisely ONCE in Vietnamese without repeating.",
                         }
                     else:
                         output = {"ok": False, "error": f"Unsupported emotion: {requested}"}
@@ -478,13 +490,14 @@ class DeviceSession:
                         and self._last_sent_emotion == "thinking"
                     ):
                         await self._send_emotion("neutral", hold=False)
-                responses.append(
-                    {
-                        "id": call_id,
-                        "name": name,
-                        "response": {"output": output},
-                    }
-                )
+                resp_item: dict[str, Any] = {
+                    "id": call_id,
+                    "name": name,
+                    "response": {"output": output},
+                }
+                if name == "set_robot_emotion":
+                    resp_item["scheduling"] = "SILENT"
+                responses.append(resp_item)
             if self.gemini and self.gemini.is_connected and responses:
                 await self.gemini.send_tool_responses(responses)
         finally:
