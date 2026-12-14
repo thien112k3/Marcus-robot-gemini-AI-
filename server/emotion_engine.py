@@ -5,6 +5,19 @@ from typing import Any
 
 VALID_EMOTIONS: tuple[str, ...] = (
     "neutral",
+    "greeting",
+    "happy",
+    "loving",
+    "embarrassed",
+    "sad",
+    "crying",
+    "angry",
+    "sleepy",
+    "thinking",
+)
+
+CORE_TOOL_EMOTIONS: tuple[str, ...] = (
+    "neutral",
     "happy",
     "loving",
     "embarrassed",
@@ -28,7 +41,7 @@ SET_ROBOT_EMOTION_TOOL_DECL: dict[str, Any] = {
         "properties": {
             "emotion": {
                 "type": "STRING",
-                "enum": list(VALID_EMOTIONS),
+                "enum": list(CORE_TOOL_EMOTIONS),
                 "description": "Target emotion name matching the character animation set.",
             },
             "hold": {
@@ -236,6 +249,29 @@ _RELEASE_TRIGGERS: tuple[str, ...] = (
     "stop being",
     "back to normal",
 )
+
+
+_GREETING_EN_RE = re.compile(r"\b(hi|hello|hey)\b", re.IGNORECASE)
+_GREETING_VI_TRIGGERS: tuple[str, ...] = (
+    "xin chào",
+    "chào bạn",
+    "chào marcus",
+    "chào robot",
+    "chào buổi sáng",
+    "chào buổi chiều",
+    "chào buổi tối",
+    "chào nhé",
+    "chào nha",
+)
+
+
+def is_greeting_request(user_text: str) -> bool:
+    low = (user_text or "").lower().strip()
+    if not low:
+        return False
+    if low == "chào" or _GREETING_EN_RE.search(low):
+        return True
+    return any(t in low for t in _GREETING_VI_TRIGGERS)
 
 
 def is_hold_emotion_request(user_text: str) -> bool:

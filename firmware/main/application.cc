@@ -301,6 +301,7 @@ void Application::Run() {
             display->UpdateStatusBar();
 
             if (GetDeviceState() == kDeviceStateIdle && clock_ticks_ == 120 && !emotion_hold_) {
+                active_emotion_ = "sleepy";
                 display->SetEmotion("sleepy");
             }
 
@@ -725,7 +726,15 @@ void Application::InitializeProtocol() {
                     if (emotion_str == "neutral") {
                         emotion_hold_ = false;
                     }
-                    display->SetEmotion(emotion_str.c_str());
+                    active_emotion_ = emotion_str;
+                    if (emotion_str == "neutral" && !emotion_hold_ &&
+                        state_machine_.GetState() == kDeviceStateSpeaking) {
+                        if (!display->SetEmotion("speaking")) {
+                            display->SetEmotion("neutral");
+                        }
+                    } else {
+                        display->SetEmotion(emotion_str.c_str());
+                    }
                 });
             }
         } else if (strcmp(type->valuestring, "mcp") == 0) {
@@ -1077,8 +1086,15 @@ void Application::HandleStateChangedEvent() {
                 display->SetStatus(Lang::Strings::STANDBY);
                 display->ClearChatMessages();  // Clear messages first
                 if (!emotion_hold_) {
-                    display->SetEmotion(
-                        "neutral");  // Then set emotion (wechat mode checks child count)
+                    active_emotion_ = "neutral";
+                    if (!startup_greeting_played_) {
+                        startup_greeting_played_ = true;
+                        if (!display->SetEmotion("greeting")) {
+                            display->SetEmotion("neutral");
+                        }
+                    } else {
+                        display->SetEmotion("neutral");  // Then set emotion (wechat mode checks child count)
+                    }
                 }
             }
             audio_service_.EnableVoiceProcessing(false);
@@ -1087,12 +1103,20 @@ void Application::HandleStateChangedEvent() {
         case kDeviceStateConnecting:
             display->SetStatus(Lang::Strings::CONNECTING);
             if (!emotion_hold_) {
+                active_emotion_ = "neutral";
                 display->SetEmotion("neutral");
             }
             display->SetChatMessage("system", "");
             break;
         case kDeviceStateListening:
             display->SetStatus(Lang::Strings::LISTENING);
+            if (!emotion_hold_) {
+                if (active_emotion_ == "neutral") {
+                    display->SetEmotion("neutral");
+                } else if (active_emotion_ == "greeting") {
+                    active_emotion_ = "neutral";
+                }
+            }
 
             // Make sure the audio processor is running
             if (play_popup_on_listening_ || !audio_service_.IsAudioProcessorRunning()) {
@@ -1111,6 +1135,9 @@ void Application::HandleStateChangedEvent() {
             break;
         case kDeviceStateSpeaking:
             display->SetStatus(Lang::Strings::SPEAKING);
+            if (!emotion_hold_ && active_emotion_ == "neutral") {
+                display->SetEmotion("speaking");
+            }
 
             if (listening_mode_ != kListeningModeRealtime) {
                 audio_service_.EnableVoiceProcessing(false);

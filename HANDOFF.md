@@ -106,12 +106,12 @@ Tài liệu tóm tắt toàn bộ cấu hình phần cứng, firmware, Gemini Li
   - `WifiConfiguring`: Tím (`#A855F7`)
   - `FatalError`: Đỏ (`#EF4444`)
 
-### Chibi Assets (`23 GIF` + WakeNet `wn9_hiesp`)
+### Chibi Assets (`25 GIF` + WakeNet `wn9_hiesp`)
 - Nguồn GIF gốc: `deskbot cube/charater/assets/`
 - Script đóng gói: `scripts/pack_character_gifs.py` → xuất ra `firmware/main/boards/bread-compact-wifi-s3cam/character_gifs/` (tối đa `127` màu + index `127` làm sentinel magenta `(255, 0, 255)` tránh lỗi bóng mờ/ghosting viền đen).
-- Đủ **9 cảm xúc** (`neutral`, `thinking`, `happy`, `loving`, `embarrassed`, `sad`, `crying`, `angry`, `sleepy`) kèm pha `*_in.gif` và `*_out.gif` (riêng `neutral` và `thinking` là loop đơn).
+- Đủ **9 cảm xúc** (`neutral`, `thinking`, `happy`, `loving`, `embarrassed`, `sad`, `crying`, `angry`, `sleepy`) kèm pha `*_in.gif`/`*_out.gif`, cộng thêm **`greeting.gif`** (vẫy tay chào khi mở máy & khi chào `hi`/`hello`) và **`speaking.gif`** (chạy khi đang nói câu trung tính theo Phương án A).
 - Wake word: `"Hi, ESP"` (`wn9_hiesp`).
-- Phân vùng `assets`: `8192 KB` tại `0x800000` (dung lượng đóng gói ~`7424 KB` / `8192 KB`).
+- Phân vùng `assets`: `8192 KB` tại `0x800000` (dung lượng đóng gói `marcus_gemini_assets.bin` = `7996.1 KB / 8192 KB`).
 
 ### MCP Tools trên ESP32 & Server
 - **Trên ESP32**: `self.camera.take_photo`, `self.camera.open_viewfinder`, `self.camera.close_viewfinder`, `self.camera.set_mode`, `self.camera.read_and_translate`, `self.focus.start`, `self.focus.status`, `self.focus.stop`, `self.audio_speaker.set_volume`, `self.screen.set_brightness`, `self.screen.snapshot`, `self.get_device_status`.

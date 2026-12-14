@@ -1640,6 +1640,10 @@ bool LcdDisplay::SetEmotion(const char* emotion) {
     }
 
     DisplayLockGuard lock(this);
+    if (normalized == "greeting" && current_emotion_ == "greeting" &&
+        emotion_phase_ == EmotionPhase::kIn && emotion_uses_image_) {
+        return true;
+    }
     if (normalized == target_emotion_ &&
         (emotion_phase_ == EmotionPhase::kIn || emotion_phase_ == EmotionPhase::kLoop) &&
         emotion_uses_image_) {
@@ -1647,6 +1651,15 @@ bool LcdDisplay::SetEmotion(const char* emotion) {
     }
 
     const uint32_t seq = ++emotion_seq_;
+    if (normalized == "greeting") {
+        current_emotion_ = "greeting";
+        target_emotion_ = "neutral";
+        bool shown = PlayGifAssetLocked("greeting", true, seq);
+        if (shown) {
+            emotion_phase_ = EmotionPhase::kIn;
+        }
+        return shown;
+    }
     std::string prev_emotion = current_emotion_;
     EmotionPhase prev_phase = emotion_phase_;
     target_emotion_ = normalized;

@@ -13,6 +13,8 @@ DST_ROOT = Path(
 ASSET_MAP: list[tuple[str, str]] = [
     ("neutral/neutral_loop.gif", "neutral.gif"),
     ("thinking/thinking_loop.gif", "thinking.gif"),
+    ("speaking/speaking_loop.gif", "speaking.gif"),
+    ("greeting/greeting_v2.gif", "greeting.gif"),
     ("happy/happy_loop.gif", "happy.gif"),
     ("happy/happy_in (1).gif", "happy_in.gif"),
     ("happy/happy_out.gif", "happy_out.gif"),
@@ -40,9 +42,10 @@ TARGET_SIZE = (240, 240)
 PALETTE_COLORS = 127  # index 0..126 opaque colors, index 127+ reserved for sentinel transparency
 TRANS_IDX = 127
 DELTA_THRESH = 6
+NEW_ASSET_DELTA_THRESH = {"greeting.gif": 10, "speaking.gif": 10}
 
 
-def optimize_gif(src_path: Path, dst_path: Path) -> tuple[int, int, bool]:
+def optimize_gif(src_path: Path, dst_path: Path, delta_thresh: int = DELTA_THRESH) -> tuple[int, int, bool]:
     im = Image.open(src_path)
     n_frames = getattr(im, "n_frames", 1)
     frames: list[Image.Image] = []
@@ -93,7 +96,7 @@ def optimize_gif(src_path: Path, dst_path: Path) -> tuple[int, int, bool]:
         diff_rgb = ImageChops.difference(prev_rgb, cur_rgb)
         r_ch, g_ch, b_ch = diff_rgb.split()
         max_ch = ImageChops.lighter(ImageChops.lighter(r_ch, g_ch), b_ch)
-        mask = max_ch.point(lambda v: 255 if v > DELTA_THRESH else 0)
+        mask = max_ch.point(lambda v: 255 if v > delta_thresh else 0)
         delta = Image.composite(qframes[k], trans_fill, mask)
         delta.putpalette(raw_pal)
         out_frames.append(delta)
@@ -134,7 +137,8 @@ def main() -> None:
         if not src_path.exists():
             raise FileNotFoundError(f"Missing source GIF: {src_path}")
         dst_path = DST_ROOT / dst_name
-        sz, nf, gct = optimize_gif(src_path, dst_path)
+        thresh = NEW_ASSET_DELTA_THRESH.get(dst_name, DELTA_THRESH)
+        sz, nf, gct = optimize_gif(src_path, dst_path, delta_thresh=thresh)
         total_bytes += sz
         gct_ok += int(gct)
         print(f"OK {dst_name:18s} ({nf:2d}f, {sz / 1024:6.1f} KB, GCT={gct})")

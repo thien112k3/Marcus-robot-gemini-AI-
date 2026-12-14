@@ -22,6 +22,7 @@ from emotion_engine import (
     classify_emotion,
     dedupe_repeated_reply,
     dedupe_transcript_append,
+    is_greeting_request,
     is_hold_emotion_request,
     is_release_emotion_request,
 )
@@ -203,6 +204,18 @@ class DeviceSession:
     async def _send_emotion(self, emotion: str, force: bool = False, hold: bool | None = None) -> None:
         emo = (emotion or "").strip().lower()
         if emo not in VALID_EMOTIONS:
+            return
+        if emo == "greeting":
+            # One-shot greeting wave: always send without hold, and track neutral afterwards
+            self._last_sent_emotion = "neutral"
+            await self.send_json(
+                {
+                    "session_id": self.session_id,
+                    "type": "llm",
+                    "emotion": "greeting",
+                    "hold": False,
+                }
+            )
             return
         effective_hold = (self._pinned_emotion is not None) if hold is None else bool(hold)
         if emo == "neutral" and not effective_hold:
@@ -536,11 +549,15 @@ class DeviceSession:
                             {"session_id": self.session_id, "type": "tts", "state": "start"}
                         )
                         if not self._turn_emotion_locked and self._pinned_emotion is None:
-                            hint_emo = classify_emotion(self._output_subtitle_buf, self._last_user_text)
-                            if hint_emo != "neutral":
-                                await self._send_emotion(hint_emo, hold=False)
-                            elif self._last_sent_emotion != "neutral":
-                                await self._send_emotion("neutral", hold=False)
+                            if is_greeting_request(self._last_user_text):
+                                self._turn_emotion_locked = True
+                                await self._send_emotion("greeting", force=True, hold=False)
+                            else:
+                                hint_emo = classify_emotion(self._output_subtitle_buf, self._last_user_text)
+                                if hint_emo != "neutral":
+                                    await self._send_emotion(hint_emo, hold=False)
+                                elif self._last_sent_emotion != "neutral":
+                                    await self._send_emotion("neutral", hold=False)
                         # Give ESP32 main task 25ms to enter kDeviceStateSpeaking before PCM arrives
                         await asyncio.sleep(0.025)
                         if gen != self.turn_generation or self._closed:
