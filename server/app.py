@@ -43,6 +43,14 @@ app = FastAPI(title="Marcus-Robot Gemini Live Server", version="1.0.0")
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 PCM_FRAME_BYTES_24K_60MS = 2880  # 24000 Hz * 2 bytes * 0.060 s
+_THINKING_MCP_TOOLS: frozenset[str] = frozenset(
+    {
+        "self__camera__take_photo",
+        "self.camera.take_photo",
+        "self__camera__read_and_translate",
+        "self.camera.read_and_translate",
+    }
+)
 
 
 def _resolve_host_with_port(headers: Any, scope: dict[str, Any] | None = None) -> str:
@@ -269,6 +277,8 @@ class DeviceSession:
                 emo = classify_emotion(final_text, self._last_user_text)
                 if emo != "neutral":
                     await self._send_emotion(emo, hold=False)
+                elif self._last_sent_emotion != "neutral":
+                    await self._send_emotion("neutral", hold=False)
             await ui_hub.broadcast(
                 {
                     "type": "transcript",
@@ -280,6 +290,7 @@ class DeviceSession:
             self._output_subtitle_buf = ""
         self._turn_emotion_locked = False
         self._last_emotion_check_len = 0
+        self._last_user_text = ""
 
     async def _flush_input_subtitle(self) -> None:
         clean_in = self._input_subtitle_buf.strip()
@@ -423,7 +434,7 @@ class DeviceSession:
                     else:
                         output = {"ok": False, "error": f"Unsupported emotion: {requested}"}
                 else:
-                    if self._pinned_emotion is None:
+                    if self._pinned_emotion is None and name in _THINKING_MCP_TOOLS:
                         await self._send_emotion("thinking", hold=False)
                     try:
                         output = await self.mcp.call_tool(name, args)
@@ -431,6 +442,12 @@ class DeviceSession:
                     except Exception as exc:
                         logger.warning("[%s] Tool call %s failed: %s", self.session_id, name, exc)
                         output = {"error": str(exc)}
+                    if (
+                        name in ("self__camera__close_viewfinder", "self.camera.close_viewfinder")
+                        and self._pinned_emotion is None
+                        and self._last_sent_emotion == "thinking"
+                    ):
+                        await self._send_emotion("neutral", hold=False)
                 responses.append(
                     {
                         "id": call_id,
@@ -518,10 +535,12 @@ class DeviceSession:
                         await self.send_json(
                             {"session_id": self.session_id, "type": "tts", "state": "start"}
                         )
-                        if not self._turn_emotion_locked and self._pinned_emotion is None and self._last_user_text:
-                            hint_emo = classify_emotion("", self._last_user_text)
+                        if not self._turn_emotion_locked and self._pinned_emotion is None:
+                            hint_emo = classify_emotion(self._output_subtitle_buf, self._last_user_text)
                             if hint_emo != "neutral":
                                 await self._send_emotion(hint_emo, hold=False)
+                            elif self._last_sent_emotion != "neutral":
+                                await self._send_emotion("neutral", hold=False)
                         # Give ESP32 main task 25ms to enter kDeviceStateSpeaking before PCM arrives
                         await asyncio.sleep(0.025)
                         if gen != self.turn_generation or self._closed:

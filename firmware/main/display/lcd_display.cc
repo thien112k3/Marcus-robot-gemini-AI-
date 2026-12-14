@@ -416,8 +416,11 @@ void LcdDisplay::ShowEmotion() {
             lv_obj_add_flag(emoji_image_, LV_OBJ_FLAG_HIDDEN);
         }
     }
-    if (emotion_uses_image_ && gif_controller_ && !gif_controller_->IsPlaying()) {
-        gif_controller_->Start();
+    bool cam_or_preview =
+        live_cam_active_.load() ||
+        (preview_image_ != nullptr && !lv_obj_has_flag(preview_image_, LV_OBJ_FLAG_HIDDEN));
+    if (emotion_uses_image_ && gif_controller_ && !gif_controller_->IsPlaying() && !cam_or_preview) {
+        gif_controller_->Resume();
     }
 }
 
@@ -1164,8 +1167,20 @@ void LcdDisplay::SetPreviewImage(std::unique_ptr<LvglImage> image) {
         lv_obj_remove_flag(emoji_box_, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(preview_image_, LV_OBJ_FLAG_HIDDEN);
         preview_image_cached_.reset();
-        if (gif_controller_) {
-            gif_controller_->Start();
+        if (!live_cam_active_.load()) {
+            if (emotion_uses_image_ &&
+                (emotion_phase_ == EmotionPhase::kIn || emotion_phase_ == EmotionPhase::kOut) &&
+                !target_emotion_.empty()) {
+                current_emotion_ = target_emotion_;
+                if (PlayGifAssetLocked(target_emotion_, false, ++emotion_seq_)) {
+                    emotion_phase_ = EmotionPhase::kLoop;
+                }
+            } else if (emotion_uses_image_ && gif_controller_ && !gif_controller_->IsPlaying()) {
+                gif_controller_->Resume();
+            }
+            if (emoji_image_ != nullptr) {
+                lv_obj_invalidate(emoji_image_);
+            }
         }
         return;
     }
@@ -1180,7 +1195,7 @@ void LcdDisplay::SetPreviewImage(std::unique_ptr<LvglImage> image) {
 
     // Hide emoji_box_
     if (gif_controller_) {
-        gif_controller_->Stop();
+        gif_controller_->Pause();
     }
     lv_obj_add_flag(emoji_box_, LV_OBJ_FLAG_HIDDEN);
     lv_obj_remove_flag(preview_image_, LV_OBJ_FLAG_HIDDEN);
@@ -1293,7 +1308,7 @@ bool LcdDisplay::StartLiveCameraView(const char* banner_text, const char* hint_t
     }
 
     if (gif_controller_) {
-        gif_controller_->Stop();
+        gif_controller_->Pause();
     }
     lv_obj_remove_flag(live_cam_overlay_, LV_OBJ_FLAG_HIDDEN);
     lv_obj_move_foreground(live_cam_overlay_);
@@ -1338,8 +1353,22 @@ void LcdDisplay::StopLiveCameraView() {
     if (live_cam_overlay_ != nullptr) {
         lv_obj_add_flag(live_cam_overlay_, LV_OBJ_FLAG_HIDDEN);
     }
-    if (emotion_uses_image_ && gif_controller_ && !gif_controller_->IsPlaying()) {
-        gif_controller_->Start();
+    bool preview_hidden =
+        (preview_image_ == nullptr) || lv_obj_has_flag(preview_image_, LV_OBJ_FLAG_HIDDEN);
+    if (preview_hidden) {
+        if (emotion_uses_image_ &&
+            (emotion_phase_ == EmotionPhase::kIn || emotion_phase_ == EmotionPhase::kOut) &&
+            !target_emotion_.empty()) {
+            current_emotion_ = target_emotion_;
+            if (PlayGifAssetLocked(target_emotion_, false, ++emotion_seq_)) {
+                emotion_phase_ = EmotionPhase::kLoop;
+            }
+        } else if (emotion_uses_image_ && gif_controller_ && !gif_controller_->IsPlaying()) {
+            gif_controller_->Resume();
+        }
+        if (emoji_image_ != nullptr) {
+            lv_obj_invalidate(emoji_image_);
+        }
     }
 }
 
@@ -1509,10 +1538,15 @@ bool LcdDisplay::PlayGifAssetLocked(const std::string& asset_name, bool play_onc
                         ctx);
                 });
             }
+            bool cam_or_preview =
+                live_cam_active_.load() ||
+                (preview_image_ != nullptr && !lv_obj_has_flag(preview_image_, LV_OBJ_FLAG_HIDDEN));
             lv_image_set_src(emoji_image_, gif_controller_->image_dsc());
-            gif_controller_->Start();
             emotion_uses_image_ = true;
-            ShowEmotion();
+            if (!cam_or_preview) {
+                gif_controller_->Start();
+                ShowEmotion();
+            }
             return true;
         }
         ESP_LOGE(TAG, "Failed to load GIF asset: %s", asset_name.c_str());

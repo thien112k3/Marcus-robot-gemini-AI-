@@ -93,11 +93,15 @@ void LvglGif::Resume() {
         return;
     }
 
-    if (timer_) {
-        playing_ = true;
-        lv_timer_resume(timer_);
-        ESP_LOGD(TAG, "GIF animation resumed");
+    if (!timer_) {
+        Start();
+        return;
     }
+
+    playing_ = true;
+    last_call_ = lv_tick_get();
+    lv_timer_resume(timer_);
+    ESP_LOGD(TAG, "GIF animation resumed");
 }
 
 void LvglGif::Stop() {
@@ -115,7 +119,11 @@ void LvglGif::Stop() {
     dirty_h_ = gif_ ? static_cast<int32_t>(gif_->height) : 0;
 
     if (gif_) {
+        int32_t saved_loop = gif_->loop_count;
         gd_rewind(gif_);
+        if (saved_loop > 0) {
+            gif_->loop_count = saved_loop;
+        }
         // Render first frame without advancing
         if (gif_->canvas) {
             gd_render_frame(gif_, gif_->canvas);
