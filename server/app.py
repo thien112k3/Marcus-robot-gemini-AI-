@@ -173,9 +173,34 @@ class DeviceSession:
         self._pacer_task: asyncio.Task[None] | None = None
         self._watchdog_task: asyncio.Task[None] | None = None
         self._reconnect_task: asyncio.Task[None] | None = None
+        self._emotion_reset_task: asyncio.Task[None] | None = None
 
     def touch(self) -> None:
         self.last_activity = time.monotonic()
+
+    def _cancel_emotion_reset(self) -> None:
+        if self._emotion_reset_task is not None:
+            self._emotion_reset_task.cancel()
+            self._emotion_reset_task = None
+
+    def _schedule_emotion_reset(self, delay_sec: float = 3.0) -> None:
+        self._cancel_emotion_reset()
+        self._emotion_reset_task = asyncio.create_task(self._delayed_emotion_reset(delay_sec))
+
+    async def _delayed_emotion_reset(self, delay_sec: float) -> None:
+        try:
+            await asyncio.sleep(delay_sec)
+            if (
+                not self._closed
+                and not self.speaking
+                and self._pinned_emotion is None
+                and self._last_sent_emotion != "neutral"
+            ):
+                await self._send_emotion("neutral", hold=False)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
 
     async def send_json(self, data: dict[str, Any]) -> None:
         if self._closed:
@@ -183,14 +208,22 @@ class DeviceSession:
         raw = json.dumps(data, ensure_ascii=False)
         async with self._ws_send_lock:
             if not self._closed:
-                await self.ws.send_text(raw)
+                try:
+                    await self.ws.send_text(raw)
+                except (WebSocketDisconnect, RuntimeError, OSError):
+                    self._closed = True
+                    logger.info("[%s] ESP32 WebSocket disconnected during send_json", self.session_id)
 
     async def send_binary(self, data: bytes) -> None:
         if self._closed:
             return
         async with self._ws_send_lock:
             if not self._closed:
-                await self.ws.send_bytes(data)
+                try:
+                    await self.ws.send_bytes(data)
+                except (WebSocketDisconnect, RuntimeError, OSError):
+                    self._closed = True
+                    logger.info("[%s] ESP32 WebSocket disconnected during send_binary", self.session_id)
 
     async def _send_mcp_payload(self, payload: dict[str, Any]) -> None:
         await self.send_json(
@@ -218,6 +251,8 @@ class DeviceSession:
             )
             return
         effective_hold = (self._pinned_emotion is not None) if hold is None else bool(hold)
+        if emo != "neutral":
+            self._cancel_emotion_reset()
         if emo == "neutral" and not effective_hold:
             self._pinned_emotion = None
         if force or emo != self._last_sent_emotion:
@@ -232,6 +267,7 @@ class DeviceSession:
             )
 
     async def handle_abort(self) -> None:
+        self._cancel_emotion_reset()
         self.turn_generation += 1
         self._pcm_remainder.clear()
         self._clear_pcm_queue()
@@ -340,25 +376,9 @@ class DeviceSession:
                 emo = classify_emotion(clean, self._last_user_text)
                 if emo != "neutral":
                     await self._send_emotion(emo, hold=False)
-            await self.send_json(
-                {
-                    "session_id": self.session_id,
-                    "type": "tts",
-                    "state": "sentence_start",
-                    "text": clean,
-                }
-            )
 
     async def _on_gemini_text(self, text: str) -> None:
         self.touch()
-        await self.send_json(
-            {
-                "session_id": self.session_id,
-                "type": "tts",
-                "state": "sentence_start",
-                "text": text,
-            }
-        )
 
     async def _on_gemini_error(self, message: str) -> None:
         recoverable = any(code in message for code in ("(1007)", "(1006)", "(1011)"))
@@ -540,6 +560,7 @@ class DeviceSession:
 
                 if kind == "frame":
                     if not self.speaking:
+                        self._cancel_emotion_reset()
                         self.speaking = True
                         burst_remaining = 4  # 1 lead-in silence + 4 frames (~300ms) pre-fill for DMA stability
                         await self.send_json(
@@ -589,6 +610,8 @@ class DeviceSession:
                             await self.send_json(
                                 {"session_id": self.session_id, "type": "tts", "state": "stop"}
                             )
+                            if self._pinned_emotion is None and self._last_sent_emotion != "neutral":
+                                self._schedule_emotion_reset(3.0)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -622,6 +645,7 @@ class DeviceSession:
         if self._closed:
             return
         self._closed = True
+        self._cancel_emotion_reset()
         self.mcp.cancel_all()
         if self._reconnect_task is not None:
             self._reconnect_task.cancel()
@@ -743,7 +767,6 @@ async def device_ws(ws: WebSocket) -> None:
 
             if msg.get("bytes") is not None:
                 pcm_in = msg["bytes"]
-                session.touch()
                 if (
                     session.gemini
                     and session.gemini.is_connected
