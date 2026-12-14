@@ -20,12 +20,22 @@ GEMINI_REST_BASE = "https://generativelanguage.googleapis.com/v1beta"
 
 
 async def list_gemini_models(api_key: str) -> list[dict[str, Any]]:
-    url = f"{GEMINI_REST_BASE}/models?key={api_key}"
+    url = f"{GEMINI_REST_BASE}/models"
+    models: list[dict[str, Any]] = []
+    page_token = ""
     async with httpx.AsyncClient(timeout=15.0) as client:
-        resp = await client.get(url)
-        resp.raise_for_status()
-        data = resp.json()
-    models = data.get("models") or []
+        for _ in range(10):
+            params: dict[str, Any] = {"key": api_key, "pageSize": 1000}
+            if page_token:
+                params["pageToken"] = page_token
+            resp = await client.get(url, params=params)
+            resp.raise_for_status()
+            data = resp.json()
+            models.extend(data.get("models") or [])
+            page_token = str(data.get("nextPageToken") or "").strip()
+            if not page_token:
+                break
+
     result: list[dict[str, Any]] = []
     for m in models:
         name = str(m.get("name") or "").replace("models/", "")
