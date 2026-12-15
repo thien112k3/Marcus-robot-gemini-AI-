@@ -3,7 +3,9 @@
 #include <esp_log.h>
 #include <cJSON.h>
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
+#include <cstdlib>
 
 #include "application.h"
 #include "assets/lang_config.h"
@@ -230,40 +232,267 @@ void SmartCameraController::TriggerCaptureAndAnalyze() {
     app.WakeWordInvoke("Chụp ảnh đi");
 }
 
-void SmartCameraController::StartFocus(int work_minutes, int check_interval_minutes) {
-    work_minutes = std::clamp(work_minutes, 1, 120);
-    check_interval_minutes = std::clamp(check_interval_minutes, 1, 30);
-    focus_interval_sec_ = check_interval_minutes * 60;
-    focus_remaining_sec_ = work_minutes * 60;
-    focus_next_check_sec_ = focus_interval_sec_;
-    focus_active_ = true;
+std::string SmartCameraController::FormatVietnameseDate(const struct tm* tm_now) {
+    static const char* kDays[] = {"CN", "T2", "T3", "T4", "T5", "T6", "T7"};
+    int wday = (tm_now->tm_wday >= 0 && tm_now->tm_wday <= 6) ? tm_now->tm_wday : 0;
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%s, %02d/%02d", kDays[wday], tm_now->tm_mday, tm_now->tm_mon + 1);
+    return buf;
+}
 
-    if (display_ != nullptr && !viewfinder_active_.load()) {
-        char buf[64];
-        snprintf(buf, sizeof(buf), "Focus: %d phút (kt mỗi %d phút)", work_minutes, check_interval_minutes);
-        display_->ShowNotification(buf, 3000);
+bool SmartCameraController::ParseRemindTime(const std::string& raw, time_t now, time_t& out_epoch,
+                                            std::string& out_label) {
+    std::string s;
+    for (char ch : raw) {
+        if (!std::isspace(static_cast<unsigned char>(ch))) {
+            s.push_back(ch);
+        }
     }
-    ESP_LOGI(TAG, "Focus started: %d min, posture check every %d min", work_minutes, check_interval_minutes);
+    if (s.empty()) {
+        return false;
+    }
+
+    int hour = -1;
+    int minute = 0;
+    const char* p = s.c_str();
+    char* end1 = nullptr;
+    long h_val = std::strtol(p, &end1, 10);
+    if (end1 == p || h_val < 0 || h_val > 23) {
+        return false;
+    }
+    hour = static_cast<int>(h_val);
+    if (*end1 == ':' || *end1 == 'h' || *end1 == 'H') {
+        const char* p2 = end1 + 1;
+        if (*p2 != '\0') {
+            char* end2 = nullptr;
+            long m_val = std::strtol(p2, &end2, 10);
+            if (end2 == p2 || m_val < 0 || m_val > 59) {
+                return false;
+            }
+            minute = static_cast<int>(m_val);
+        }
+    } else if (*end1 != '\0') {
+        return false;
+    }
+
+    struct tm target {};
+    localtime_r(&now, &target);
+    target.tm_hour = hour;
+    target.tm_min = minute;
+    target.tm_sec = 0;
+    time_t candidate = mktime(&target);
+    if (candidate == static_cast<time_t>(-1)) {
+        return false;
+    }
+    if (candidate <= now - 30) {
+        candidate += 86400;
+    }
+    out_epoch = candidate;
+    char lbl[16];
+    snprintf(lbl, sizeof(lbl), "%02d:%02d", hour, minute);
+    out_label = lbl;
+    return true;
+}
+
+void SmartCameraController::RefreshBoardDisplay() {
+    if (display_ == nullptr || viewfinder_active_.load()) {
+        return;
+    }
+
+    FocusPhase phase = FocusPhase::kIdle;
+    int total_sec = 0;
+    int remaining_sec = 0;
+    bool note_on = false;
+    std::string note_copy;
+    std::string remind_copy;
+    bool clock_on = false;
+    bool colon_on = true;
+
+    {
+        std::lock_guard<std::mutex> lock(board_mutex_);
+        phase = focus_phase_;
+        total_sec = focus_total_sec_;
+        remaining_sec = focus_remaining_sec_;
+        note_on = note_active_;
+        note_copy = note_text_;
+        remind_copy = note_remind_label_;
+        clock_on = clock_mode_;
+        colon_on = clock_colon_on_;
+    }
+
+    if (phase == FocusPhase::kFocus || phase == FocusPhase::kBreak) {
+        bool is_break = (phase == FocusPhase::kBreak);
+        int mins = remaining_sec / 60;
+        int secs = remaining_sec % 60;
+        char tbuf[16];
+        snprintf(tbuf, sizeof(tbuf), "%02d:%02d", mins, secs);
+        int progress = (total_sec > 0) ? ((total_sec - remaining_sec) * 1000) / total_sec : 1000;
+        display_->ShowFocusBoard(tbuf, is_break, progress);
+        return;
+    }
+
+    if (note_on && !note_copy.empty()) {
+        std::string header = remind_copy.empty() ? "GHI CHÚ" : ("GHIM • " + remind_copy);
+        display_->ShowNoteBoard(header.c_str(), note_copy.c_str());
+        return;
+    }
+
+    if (clock_on) {
+        time_t now = time(nullptr);
+        struct tm tm_now {};
+        localtime_r(&now, &tm_now);
+        if (tm_now.tm_year >= 2025 - 1900) {
+            char tbuf[16];
+            snprintf(tbuf, sizeof(tbuf), colon_on ? "%02d:%02d" : "%02d %02d",
+                     tm_now.tm_hour, tm_now.tm_min);
+            std::string dbuf = FormatVietnameseDate(&tm_now);
+            display_->ShowClockBoard(tbuf, dbuf.c_str());
+        } else {
+            display_->ShowClockBoard("--:--", "Đang đồng bộ");
+        }
+        return;
+    }
+
+    if (display_->IsBoardVisible()) {
+        display_->HideBoard();
+        display_->SetEmotion("neutral");
+    }
+}
+
+void SmartCameraController::StartFocus(int work_minutes, int break_minutes, int check_interval_minutes) {
+    work_minutes = std::clamp(work_minutes, 1, 120);
+    break_minutes = std::clamp(break_minutes, 0, 60);
+    check_interval_minutes = std::clamp(check_interval_minutes, 1, 30);
+
+    {
+        std::lock_guard<std::mutex> lock(board_mutex_);
+        focus_interval_sec_ = check_interval_minutes * 60;
+        focus_total_sec_ = work_minutes * 60;
+        focus_remaining_sec_ = focus_total_sec_;
+        break_minutes_ = break_minutes;
+        break_wait_sec_ = 0;
+        focus_next_check_sec_ = focus_interval_sec_;
+        focus_phase_ = FocusPhase::kFocus;
+        focus_active_ = true;
+    }
+
+    Application::GetInstance().Schedule([this]() { RefreshBoardDisplay(); });
+    ESP_LOGI(TAG, "Focus started: %d min work, %d min break, check every %d min",
+             work_minutes, break_minutes, check_interval_minutes);
 }
 
 void SmartCameraController::StopFocus() {
-    if (!focus_active_.exchange(false)) {
+    bool was_active = false;
+    {
+        std::lock_guard<std::mutex> lock(board_mutex_);
+        was_active = focus_active_.exchange(false) || (focus_phase_ != FocusPhase::kIdle);
+        focus_phase_ = FocusPhase::kIdle;
+        focus_total_sec_ = 0;
+        focus_remaining_sec_ = 0;
+        break_wait_sec_ = 0;
+        focus_next_check_sec_ = 0;
+    }
+    if (!was_active) {
         return;
     }
-    focus_remaining_sec_ = 0;
-    focus_next_check_sec_ = 0;
-    if (display_ != nullptr && !viewfinder_active_.load()) {
-        display_->ShowNotification("Đã tắt chế độ Focus", 2500);
-    }
+
+    Application::GetInstance().Schedule([this]() {
+        RefreshBoardDisplay();
+        if (display_ != nullptr && !viewfinder_active_.load()) {
+            display_->ShowNotification("Đã tắt chế độ Focus", 2000);
+        }
+    });
     ESP_LOGI(TAG, "Focus stopped");
 }
 
+void SmartCameraController::SetClockMode(bool enabled) {
+    {
+        std::lock_guard<std::mutex> lock(board_mutex_);
+        clock_mode_ = enabled;
+        clock_colon_on_ = true;
+    }
+    Application::GetInstance().Schedule([this]() { RefreshBoardDisplay(); });
+    ESP_LOGI(TAG, "Clock mode set to %s", enabled ? "ON" : "OFF");
+}
+
+bool SmartCameraController::IsClockMode() const {
+    std::lock_guard<std::mutex> lock(board_mutex_);
+    return clock_mode_;
+}
+
+std::string SmartCameraController::SetNote(const std::string& text, const std::string& remind_at,
+                                           int duration_minutes) {
+    size_t start = text.find_first_not_of(" \t\r\n");
+    size_t end = text.find_last_not_of(" \t\r\n");
+    std::string trimmed = (start == std::string::npos) ? "" : text.substr(start, end - start + 1);
+    if (trimmed.empty()) {
+        ClearNote();
+        return GetFocusStatusJson();
+    }
+
+    time_t now = time(nullptr);
+    time_t expire_epoch = 0;
+    std::string remind_label;
+    if (!remind_at.empty() && now >= 1700000000) {
+        ParseRemindTime(remind_at, now, expire_epoch, remind_label);
+    } else if (duration_minutes > 0 && now >= 1700000000) {
+        duration_minutes = std::clamp(duration_minutes, 1, 1440);
+        expire_epoch = now + duration_minutes * 60;
+        struct tm tm_exp {};
+        localtime_r(&expire_epoch, &tm_exp);
+        char lbl[16];
+        snprintf(lbl, sizeof(lbl), "%02d:%02d", tm_exp.tm_hour, tm_exp.tm_min);
+        remind_label = lbl;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(board_mutex_);
+        note_active_ = true;
+        note_text_ = trimmed;
+        note_remind_label_ = remind_label;
+        note_expire_epoch_ = expire_epoch;
+    }
+
+    Application::GetInstance().Schedule([this]() { RefreshBoardDisplay(); });
+    ESP_LOGI(TAG, "Pinned note: '%s' remind='%s'", trimmed.c_str(), remind_label.c_str());
+    return GetFocusStatusJson();
+}
+
+void SmartCameraController::ClearNote() {
+    {
+        std::lock_guard<std::mutex> lock(board_mutex_);
+        note_active_ = false;
+        note_text_.clear();
+        note_remind_label_.clear();
+        note_expire_epoch_ = 0;
+    }
+    Application::GetInstance().Schedule([this]() { RefreshBoardDisplay(); });
+    ESP_LOGI(TAG, "Pinned note cleared");
+}
+
 std::string SmartCameraController::GetFocusStatusJson() const {
+    std::lock_guard<std::mutex> lock(board_mutex_);
+    const char* phase_str = "idle";
+    if (focus_phase_ == FocusPhase::kFocus) {
+        phase_str = "focus";
+    } else if (focus_phase_ == FocusPhase::kBreakWait) {
+        phase_str = "break_wait";
+    } else if (focus_phase_ == FocusPhase::kBreak) {
+        phase_str = "break";
+    }
+
     cJSON* root = cJSON_CreateObject();
     cJSON_AddBoolToObject(root, "active", focus_active_.load());
+    cJSON_AddStringToObject(root, "phase", phase_str);
+    cJSON_AddNumberToObject(root, "total_seconds", focus_total_sec_);
     cJSON_AddNumberToObject(root, "remaining_minutes", focus_remaining_sec_ / 60);
     cJSON_AddNumberToObject(root, "remaining_seconds", focus_remaining_sec_);
+    cJSON_AddNumberToObject(root, "break_minutes", break_minutes_);
     cJSON_AddNumberToObject(root, "check_interval_minutes", focus_interval_sec_ / 60);
+    cJSON_AddBoolToObject(root, "clock_mode", clock_mode_);
+    cJSON_AddBoolToObject(root, "note_active", note_active_);
+    cJSON_AddStringToObject(root, "note_text", note_text_.c_str());
+    cJSON_AddStringToObject(root, "note_remind_at", note_remind_label_.c_str());
     char* str = cJSON_PrintUnformatted(root);
     std::string result = str ? str : "{}";
     if (str) {
@@ -331,18 +560,99 @@ void SmartCameraController::OnOneSecondTick() {
         }
     }
 
-    // 2. Pomodoro Focus & Posture Check
-    if (!focus_active_.load()) {
-        return;
+    // 2. Sticky Note / Reminder Expiration Check
+    std::string expired_note_text;
+    {
+        std::lock_guard<std::mutex> lock(board_mutex_);
+        if (note_active_ && note_expire_epoch_ > 0) {
+            time_t now = time(nullptr);
+            if (now >= 1700000000 && now >= note_expire_epoch_) {
+                expired_note_text = note_text_;
+                note_active_ = false;
+                note_text_.clear();
+                note_remind_label_.clear();
+                note_expire_epoch_ = 0;
+            }
+        }
+    }
+    if (!expired_note_text.empty()) {
+        Application::GetInstance().Schedule([this, expired_note_text]() {
+            RefreshBoardDisplay();
+            auto& app = Application::GetInstance();
+            app.PlaySound(Lang::Sounds::OGG_POPUP);
+            if (app.GetDeviceState() == kDeviceStateIdle) {
+                CloseViewfinder();
+                app.WakeWordInvoke("Nhắc hẹn: " + expired_note_text);
+            } else if (display_ != nullptr) {
+                display_->ShowNotification("Nhắc hẹn: " + expired_note_text, 5000);
+            }
+        });
     }
 
-    if (focus_remaining_sec_ > 0) {
-        focus_remaining_sec_--;
+    // 3. Pomodoro Focus, Break & Large Clock Signboard Tick
+    bool should_refresh_board = false;
+    bool focus_just_finished = false;
+    bool break_just_finished = false;
+    bool run_posture_check = false;
+
+    {
+        std::lock_guard<std::mutex> lock(board_mutex_);
+        if (focus_phase_ == FocusPhase::kFocus) {
+            if (focus_remaining_sec_ > 0) {
+                focus_remaining_sec_--;
+            }
+            if (focus_remaining_sec_ <= 0) {
+                focus_just_finished = true;
+                if (break_minutes_ > 0) {
+                    focus_phase_ = FocusPhase::kBreakWait;
+                    break_wait_sec_ = 10;
+                } else {
+                    focus_phase_ = FocusPhase::kIdle;
+                    focus_active_ = false;
+                }
+            } else {
+                should_refresh_board = true;
+                if (focus_next_check_sec_ > 0) {
+                    focus_next_check_sec_--;
+                }
+                if (focus_next_check_sec_ <= 0) {
+                    focus_next_check_sec_ = focus_interval_sec_;
+                    run_posture_check = true;
+                }
+            }
+        } else if (focus_phase_ == FocusPhase::kBreakWait) {
+            if (break_wait_sec_ > 0) {
+                break_wait_sec_--;
+            }
+            if (break_wait_sec_ <= 0) {
+                focus_phase_ = FocusPhase::kBreak;
+                focus_total_sec_ = break_minutes_ * 60;
+                focus_remaining_sec_ = focus_total_sec_;
+                should_refresh_board = true;
+            }
+        } else if (focus_phase_ == FocusPhase::kBreak) {
+            if (focus_remaining_sec_ > 0) {
+                focus_remaining_sec_--;
+            }
+            if (focus_remaining_sec_ <= 0) {
+                focus_phase_ = FocusPhase::kIdle;
+                focus_active_ = false;
+                break_just_finished = true;
+            } else {
+                should_refresh_board = true;
+            }
+        } else if (clock_mode_ && !note_active_) {
+            clock_colon_on_ = !clock_colon_on_;
+            should_refresh_board = true;
+        }
     }
 
-    if (focus_remaining_sec_ <= 0) {
-        focus_active_ = false;
+    if (focus_just_finished) {
         Application::GetInstance().Schedule([this]() {
+            if (display_ != nullptr) {
+                display_->HideBoard();
+                display_->SetEmotion("happy");
+            }
             auto& app = Application::GetInstance();
             app.PlaySound(Lang::Sounds::OGG_POPUP);
             if (app.GetDeviceState() == kDeviceStateIdle) {
@@ -355,12 +665,24 @@ void SmartCameraController::OnOneSecondTick() {
         return;
     }
 
-    if (focus_next_check_sec_ > 0) {
-        focus_next_check_sec_--;
+    if (break_just_finished) {
+        Application::GetInstance().Schedule([this]() {
+            if (display_ != nullptr) {
+                display_->HideBoard();
+                display_->SetEmotion("happy");
+                display_->ShowNotification("Hết giờ nghỉ giải lao!", 4000);
+            }
+            Application::GetInstance().PlaySound(Lang::Sounds::OGG_POPUP);
+            RefreshBoardDisplay();
+        });
+        return;
     }
 
-    if (focus_next_check_sec_ <= 0) {
-        focus_next_check_sec_ = focus_interval_sec_;
+    if (should_refresh_board && !viewfinder_active_.load()) {
+        Application::GetInstance().Schedule([this]() { RefreshBoardDisplay(); });
+    }
+
+    if (run_posture_check) {
         Application::GetInstance().Schedule([this]() {
             if (!focus_active_.load()) {
                 return;
@@ -371,20 +693,8 @@ void SmartCameraController::OnOneSecondTick() {
                 camera_->SetPendingCaptureOverride(kFocusCheckPrompt, false);
                 app.WakeWordInvoke("Chụp ảnh đi");
             } else {
+                std::lock_guard<std::mutex> lock(board_mutex_);
                 focus_next_check_sec_ = 15;
-            }
-        });
-        return;
-    }
-
-    if ((focus_remaining_sec_ % 60) == 0 && !viewfinder_active_.load()) {
-        int mins = focus_remaining_sec_ / 60;
-        Application::GetInstance().Schedule([this, mins]() {
-            if (focus_active_.load() && display_ != nullptr && !viewfinder_active_.load() &&
-                Application::GetInstance().GetDeviceState() == kDeviceStateIdle) {
-                char buf[48];
-                snprintf(buf, sizeof(buf), "Focus: còn %d phút", mins);
-                display_->ShowNotification(buf, 2500);
             }
         });
     }
@@ -475,33 +785,71 @@ void SmartCameraController::InitializeTools() {
 
     mcp.AddTool(
         "self.focus.start",
-        "Start Pomodoro study/work focus mode with periodic camera posture and phone-distraction checks. "
-        "Args: `work_minutes` (1-120, default 25) and `check_interval_minutes` (1-30, default 5).",
+        "Start Pomodoro study/work focus mode showing a large countdown board on screen with periodic posture checks, followed by a break countdown. "
+        "Args: `work_minutes` (1-120, default 25), `break_minutes` (0-60, default 5), and `check_interval_minutes` (1-30, default 5).",
         PropertyList({
             Property("work_minutes", kPropertyTypeInteger, 25, 1, 120),
+            Property("break_minutes", kPropertyTypeInteger, 5, 0, 60),
             Property("check_interval_minutes", kPropertyTypeInteger, 5, 1, 30),
         }),
         [this](const PropertyList& properties) -> ReturnValue {
             int work = properties["work_minutes"].value<int>();
+            int brk = properties["break_minutes"].value<int>();
             int interval = properties["check_interval_minutes"].value<int>();
-            StartFocus(work, interval);
+            StartFocus(work, brk, interval);
             return GetFocusStatusJson();
         });
 
     mcp.AddTool(
         "self.focus.stop",
-        "Stop Pomodoro study/work focus mode and cancel periodic camera posture checks.",
+        "Stop Pomodoro study/work focus or break mode and cancel posture checks.",
         PropertyList(),
         [this](const PropertyList& properties) -> ReturnValue {
             StopFocus();
-            return true;
+            return GetFocusStatusJson();
         });
 
     mcp.AddTool(
         "self.focus.status",
-        "Get current Pomodoro focus mode status and remaining minutes.",
+        "Get current Pomodoro focus mode, large clock mode, and pinned sticky note status.",
         PropertyList(),
         [this](const PropertyList& properties) -> ReturnValue {
+            return GetFocusStatusJson();
+        });
+
+    mcp.AddTool(
+        "self.screen.set_clock_mode",
+        "Show or hide the large Chibi clock signboard (HH:MM and date). "
+        "Call when the user asks to open/show or close/turn off the clock.",
+        PropertyList({Property("enabled", kPropertyTypeBoolean, true)}),
+        [this](const PropertyList& properties) -> ReturnValue {
+            bool enabled = properties["enabled"].value<bool>();
+            SetClockMode(enabled);
+            return GetFocusStatusJson();
+        });
+
+    mcp.AddTool(
+        "self.screen.set_note",
+        "Pin a short sticky note or timed reminder on the Chibi signboard until the user clears it or the reminder time arrives. "
+        "Args: `text` (short note, e.g. 'Hop luc 15h' or 'Uong nuoc'), optional `remind_at` ('HH:MM' 24h format), optional `duration_minutes` (relative minutes until reminder).",
+        PropertyList({
+            Property("text", kPropertyTypeString),
+            Property("remind_at", kPropertyTypeString, std::string("")),
+            Property("duration_minutes", kPropertyTypeInteger, 0, 0, 1440),
+        }),
+        [this](const PropertyList& properties) -> ReturnValue {
+            auto text = properties["text"].value<std::string>();
+            auto remind_at = properties["remind_at"].value<std::string>();
+            int dur = properties["duration_minutes"].value<int>();
+            return SetNote(text, remind_at, dur);
+        });
+
+    mcp.AddTool(
+        "self.screen.clear_note",
+        "Clear the pinned sticky note or reminder from the Chibi signboard.",
+        PropertyList(),
+        [this](const PropertyList& properties) -> ReturnValue {
+            ClearNote();
             return GetFocusStatusJson();
         });
 }

@@ -60,6 +60,26 @@ protected:
     int live_cam_active_buf_ = 0;
     std::atomic<bool> live_cam_active_{false};
 
+public:
+    enum class BoardMode {
+        kNone,
+        kClock,
+        kFocus,
+        kBreak,
+        kNote,
+    };
+
+protected:
+    std::atomic<BoardMode> board_mode_{BoardMode::kNone};
+    lv_obj_t* board_overlay_ = nullptr;
+    lv_obj_t* board_big_label_ = nullptr;
+    lv_obj_t* board_sub_label_ = nullptr;
+    lv_obj_t* board_bar_track_ = nullptr;
+    lv_obj_t* board_bar_fill_ = nullptr;
+    lv_obj_t* board_note_title_label_ = nullptr;
+    lv_obj_t* board_note_body_label_ = nullptr;
+    void EnsureClockBoardGifLocked();
+
     void InitializeLcdThemes();
     void ShowEmotion();
     virtual bool Lock(int timeout_ms = 0) override;
@@ -89,6 +109,12 @@ public:
     void SetLiveCameraBanner(const char* banner_text, const char* hint_text);
     void StopLiveCameraView();
     bool IsLiveCameraViewActive() const { return live_cam_active_.load(); }
+
+    void ShowClockBoard(const char* time_text, const char* date_text);
+    void ShowFocusBoard(const char* countdown_text, bool is_break, int progress_permille);
+    void ShowNoteBoard(const char* header_text, const char* body_text);
+    void HideBoard();
+    bool IsBoardVisible() const { return board_mode_.load() != BoardMode::kNone; }
 };
 
 // SPI LCD display

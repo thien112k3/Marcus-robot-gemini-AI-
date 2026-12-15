@@ -27,9 +27,7 @@ ASSET_MAP: list[tuple[str, str]] = [
     ("sad/sad_loop.gif", "sad.gif"),
     ("sad/sad_in.gif", "sad_in.gif"),
     ("sad/sad_out.gif", "sad_out.gif"),
-    ("crying/crying_hands_v2_loop.gif", "crying.gif"),
-    ("crying/crying_hands_v2_in.gif", "crying_in.gif"),
-    ("crying/crying_hands_v2_out.gif", "crying_out.gif"),
+    ("../clock/clock_board_idle.gif", "clock_board.gif"),
     ("angry/angry_loop.gif", "angry.gif"),
     ("angry/angry_in.gif", "angry_in.gif"),
     ("angry/angry_out.gif", "angry_out.gif"),
@@ -42,7 +40,7 @@ TARGET_SIZE = (240, 240)
 PALETTE_COLORS = 127  # index 0..126 opaque colors, index 127+ reserved for sentinel transparency
 TRANS_IDX = 127
 DELTA_THRESH = 6
-NEW_ASSET_DELTA_THRESH = {"greeting.gif": 10, "speaking.gif": 10}
+NEW_ASSET_DELTA_THRESH = {"greeting.gif": 10, "speaking.gif": 10, "clock_board.gif": 8}
 
 
 def optimize_gif(src_path: Path, dst_path: Path, delta_thresh: int = DELTA_THRESH) -> tuple[int, int, bool]:
@@ -133,7 +131,7 @@ def main() -> None:
     total_bytes = 0
     gct_ok = 0
     for rel_src, dst_name in ASSET_MAP:
-        src_path = SRC_ROOT / rel_src
+        src_path = (SRC_ROOT / rel_src).resolve()
         if not src_path.exists():
             raise FileNotFoundError(f"Missing source GIF: {src_path}")
         dst_path = DST_ROOT / dst_name

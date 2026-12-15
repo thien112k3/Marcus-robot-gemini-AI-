@@ -1,6 +1,8 @@
 #pragma once
 
 #include <atomic>
+#include <ctime>
+#include <mutex>
 #include <string>
 
 #include <esp_timer.h>
@@ -19,7 +21,8 @@ enum class CameraMode {
 
 /**
  * Coordinates live camera viewfinder, quick scan / English vocab mode,
- * OCR/translation/QR reading, and Pomodoro posture focus checks.
+ * OCR/translation/QR reading, Pomodoro posture focus checks,
+ * and the Chibi large Clock / Focus / Sticky Note signboard.
  */
 class SmartCameraController {
 public:
@@ -39,10 +42,15 @@ public:
     CameraMode GetMode() const { return mode_; }
     void TriggerCaptureAndAnalyze();
 
-    void StartFocus(int work_minutes, int check_interval_minutes);
+    void StartFocus(int work_minutes, int break_minutes = 5, int check_interval_minutes = 5);
     void StopFocus();
     bool IsFocusActive() const { return focus_active_.load(); }
     std::string GetFocusStatusJson() const;
+
+    void SetClockMode(bool enabled);
+    bool IsClockMode() const;
+    std::string SetNote(const std::string& text, const std::string& remind_at = "", int duration_minutes = 0);
+    void ClearNote();
 
     static const char* ModeBanner(CameraMode mode);
     static const char* ModeHint(CameraMode mode);
@@ -50,10 +58,20 @@ public:
     static CameraMode ParseMode(const std::string& mode_str);
 
 private:
+    enum class FocusPhase {
+        kIdle,
+        kFocus,
+        kBreakWait,
+        kBreak,
+    };
+
     static void ViewfinderTaskEntry(void* arg);
     static void TickTimerCallback(void* arg);
     void ViewfinderLoop();
     void OnOneSecondTick();
+    void RefreshBoardDisplay();
+    static bool ParseRemindTime(const std::string& raw, time_t now, time_t& out_epoch, std::string& out_label);
+    static std::string FormatVietnameseDate(const struct tm* tm_now);
 
     Esp32Camera* camera_ = nullptr;
     LcdDisplay* display_ = nullptr;
@@ -65,10 +83,23 @@ private:
     int auto_scan_interval_sec_ = 0;
     int auto_scan_countdown_sec_ = 0;
 
+    mutable std::mutex board_mutex_;
     std::atomic<bool> focus_active_{false};
+    FocusPhase focus_phase_ = FocusPhase::kIdle;
+    int focus_total_sec_ = 0;
     int focus_remaining_sec_ = 0;
+    int break_minutes_ = 5;
+    int break_wait_sec_ = 0;
     int focus_interval_sec_ = 300;
     int focus_next_check_sec_ = 0;
+
+    bool clock_mode_ = false;
+    bool clock_colon_on_ = true;
+
+    bool note_active_ = false;
+    std::string note_text_;
+    std::string note_remind_label_;
+    time_t note_expire_epoch_ = 0;
 
     esp_timer_handle_t tick_timer_ = nullptr;
 

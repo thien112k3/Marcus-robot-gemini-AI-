@@ -54,6 +54,20 @@ _THINKING_MCP_TOOLS: frozenset[str] = frozenset(
         "self.camera.read_and_translate",
     }
 )
+_BOARD_MCP_TOOLS: frozenset[str] = frozenset(
+    {
+        "self__screen__set_clock_mode",
+        "self.screen.set_clock_mode",
+        "self__screen__set_note",
+        "self.screen.set_note",
+        "self__screen__clear_note",
+        "self.screen.clear_note",
+        "self__focus__start",
+        "self.focus.start",
+        "self__focus__stop",
+        "self.focus.stop",
+    }
+)
 
 
 def _resolve_host_with_port(headers: Any, scope: dict[str, Any] | None = None) -> str:
@@ -170,6 +184,10 @@ class DeviceSession:
         self._last_emotion_check_len = 0
         self._text_send_until = 0.0
         self._reconnecting_gemini = False
+        self.clock_mode = False
+        self.note_text = ""
+        self.note_remind_at = ""
+        self.focus_active = False
 
         self.mcp = McpBridge(self._send_mcp_payload)
         self.gemini: GeminiLiveSession | None = None
@@ -180,6 +198,34 @@ class DeviceSession:
 
     def touch(self) -> None:
         self.last_activity = time.monotonic()
+
+    async def broadcast_board_state(self) -> None:
+        await ui_hub.broadcast(
+            {
+                "type": "board",
+                "clock_mode": self.clock_mode,
+                "note_text": self.note_text,
+                "note_remind_at": self.note_remind_at,
+                "focus_active": self.focus_active,
+                "session_id": self.session_id,
+            }
+        )
+
+    async def sync_board_from_output(self, output: Any) -> None:
+        if not isinstance(output, dict):
+            return
+        if "clock_mode" in output:
+            self.clock_mode = bool(output["clock_mode"])
+        if "note_active" in output:
+            if output["note_active"]:
+                self.note_text = str(output.get("note_text") or "")
+                self.note_remind_at = str(output.get("note_remind_at") or "")
+            else:
+                self.note_text = ""
+                self.note_remind_at = ""
+        if "active" in output:
+            self.focus_active = bool(output["active"])
+        await self.broadcast_board_state()
 
     def _cancel_emotion_reset(self) -> None:
         if self._emotion_reset_task is not None:
@@ -478,9 +524,13 @@ class DeviceSession:
                 else:
                     if self._pinned_emotion is None and name in _THINKING_MCP_TOOLS:
                         await self._send_emotion("thinking", hold=False)
+                    if name in _BOARD_MCP_TOOLS:
+                        self._turn_emotion_locked = True
                     try:
                         output = await self.mcp.call_tool(name, args)
                         logger.info("[%s] Tool call %s -> %s", self.session_id, name, output)
+                        if name in _BOARD_MCP_TOOLS:
+                            await self.sync_board_from_output(output)
                     except Exception as exc:
                         logger.warning("[%s] Tool call %s failed: %s", self.session_id, name, exc)
                         output = {"error": str(exc)}
@@ -816,9 +866,20 @@ async def device_ws(ws: WebSocket) -> None:
                     if det_text == "Chụp ảnh đi":
                         asyncio.create_task(session.trigger_direct_capture())
                     elif det_text == "Hết giờ":
+                        session.focus_active = False
+                        await session.broadcast_board_state()
                         if session.gemini and session.gemini.is_connected:
                             await session.gemini.send_client_text(
                                 "Hết giờ tập trung Pomodoro rồi! Hãy chúc mừng tôi ngắn gọn và nhắc tôi đứng dậy nghỉ ngơi 5 phút bằng tiếng Việt thật vui vẻ."
+                            )
+                    elif det_text.startswith("Nhắc hẹn:"):
+                        session.note_text = ""
+                        session.note_remind_at = ""
+                        await session.broadcast_board_state()
+                        note_body = det_text[len("Nhắc hẹn:") :].strip()
+                        if session.gemini and session.gemini.is_connected:
+                            await session.gemini.send_client_text(
+                                f"Đến giờ nhắc hẹn rồi! Hãy nhắc người dùng thật ngắn gọn, tự nhiên bằng tiếng Việt: {note_body}"
                             )
                 elif state == "stop":
                     logger.debug("[%s] Listen stop", session_id)
@@ -951,6 +1012,10 @@ async def get_status(request: Request) -> JSONResponse:
             "tools": [t.mcp_name for t in s.mcp.tools],
             "gemini_connected": bool(s.gemini and s.gemini.is_connected),
             "speaking": s.speaking,
+            "clock_mode": s.clock_mode,
+            "note_text": s.note_text,
+            "note_remind_at": s.note_remind_at,
+            "focus_active": s.focus_active,
         }
         for s in active_sessions.values()
     ]
@@ -1023,6 +1088,69 @@ async def chat_text(request: Request) -> JSONResponse:
         await ui_hub.broadcast({"type": "transcript", "role": "user", "text": text})
         await ui_hub.broadcast({"type": "transcript", "role": "assistant", "text": reply})
         return JSONResponse({"ok": True, "mode": "pc_rest", "reply": reply})
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+
+@app.post("/api/clock-mode")
+async def set_clock_mode_api(request: Request) -> JSONResponse:
+    body = await request.json()
+    enabled = bool((body or {}).get("enabled", True))
+    session = get_target_session()
+    if session is None:
+        return JSONResponse({"ok": False, "error": "Chưa có ESP32 kết nối"}, status_code=400)
+    try:
+        output = await session.mcp.call_tool("self.screen.set_clock_mode", {"enabled": enabled})
+        await session.sync_board_from_output(output)
+        return JSONResponse({"ok": True, "clock_mode": session.clock_mode, "result": output})
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+
+@app.post("/api/note")
+async def set_note_api(request: Request) -> JSONResponse:
+    body = await request.json()
+    text = str((body or {}).get("text") or "").strip()
+    remind_at = str((body or {}).get("remind_at") or "").strip()
+    duration_minutes = int((body or {}).get("duration_minutes") or 0)
+    session = get_target_session()
+    if session is None:
+        return JSONResponse({"ok": False, "error": "Chưa có ESP32 kết nối"}, status_code=400)
+    try:
+        if text:
+            output = await session.mcp.call_tool(
+                "self.screen.set_note",
+                {"text": text, "remind_at": remind_at, "duration_minutes": duration_minutes},
+            )
+        else:
+            output = await session.mcp.call_tool("self.screen.clear_note", {})
+        await session.sync_board_from_output(output)
+        return JSONResponse(
+            {"ok": True, "note_text": session.note_text, "note_remind_at": session.note_remind_at, "result": output}
+        )
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+
+@app.post("/api/focus")
+async def set_focus_api(request: Request) -> JSONResponse:
+    body = await request.json()
+    action = str((body or {}).get("action") or "start").strip().lower()
+    work_minutes = max(1, min(120, int((body or {}).get("work_minutes") or 25)))
+    break_minutes = max(0, min(60, int((body or {}).get("break_minutes") or 5)))
+    session = get_target_session()
+    if session is None:
+        return JSONResponse({"ok": False, "error": "Chưa có ESP32 kết nối"}, status_code=400)
+    try:
+        if action == "stop":
+            output = await session.mcp.call_tool("self.focus.stop", {})
+        else:
+            output = await session.mcp.call_tool(
+                "self.focus.start",
+                {"work_minutes": work_minutes, "break_minutes": break_minutes, "check_interval_minutes": 5},
+            )
+        await session.sync_board_from_output(output)
+        return JSONResponse({"ok": True, "focus_active": session.focus_active, "result": output})
     except Exception as exc:
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
 

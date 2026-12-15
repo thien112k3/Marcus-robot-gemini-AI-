@@ -10,7 +10,6 @@ VALID_EMOTIONS: tuple[str, ...] = (
     "loving",
     "embarrassed",
     "sad",
-    "crying",
     "angry",
     "sleepy",
     "thinking",
@@ -22,7 +21,6 @@ CORE_TOOL_EMOTIONS: tuple[str, ...] = (
     "loving",
     "embarrassed",
     "sad",
-    "crying",
     "angry",
     "sleepy",
     "thinking",
@@ -34,7 +32,7 @@ SET_ROBOT_EMOTION_TOOL_DECL: dict[str, Any] = {
     "description": (
         "Set or hold the robot's animated facial expression on its screen. "
         "ONLY call this tool when the user explicitly asks to show, hold, change, or stop a facial expression "
-        "(angry, sad, crying, embarrassed/shy, loving, sleepy, thinking, happy, neutral), "
+        "(angry, sad, embarrassed/shy, loving, sleepy, thinking, happy, neutral), "
         "or on a major emotional shift — do NOT call it for simple greetings like hi/hello."
     ),
     "parameters": {
@@ -59,83 +57,6 @@ SET_ROBOT_EMOTION_TOOL_DECL: dict[str, Any] = {
 
 _RULES: list[tuple[str, tuple[str, ...]]] = [
     (
-        "crying",
-        (
-            "hu hu",
-            "huhu",
-            "hức",
-            "oà khóc",
-            "khóc nức",
-            "khóc òa",
-            "khóc mất",
-            "rơi nước mắt",
-            "crying",
-            "sobbing",
-        ),
-    ),
-    (
-        "angry",
-        (
-            "tức giận",
-            "bực mình",
-            "giận dỗi",
-            "giận rồi",
-            "quá đáng",
-            "không chấp nhận",
-            "đồ đáng ghét",
-            "bực quá",
-            "angry",
-            "furious",
-        ),
-    ),
-    (
-        "loving",
-        (
-            "yêu bạn",
-            "thương bạn",
-            "yêu quá",
-            "thương quá",
-            "thả tim",
-            "trái tim",
-            "moah",
-            "iu quá",
-            "love you",
-            "❤️",
-            "😘",
-        ),
-    ),
-    (
-        "embarrassed",
-        (
-            "ngại quá",
-            "xấu hổ",
-            "đỏ mặt",
-            "ngượng quá",
-            "ngại ghê",
-            "ngượng ngùng",
-            "ngạc nhiên",
-            "giật mình",
-            "trời ơi thật á",
-            "embarrassed",
-            "blush",
-        ),
-    ),
-    (
-        "sleepy",
-        (
-            "buồn ngủ",
-            "ngái ngủ",
-            "đi ngủ",
-            "ngáp",
-            "chúc ngủ ngon",
-            "ngủ ngon",
-            "mệt quá",
-            "mỏi mắt",
-            "sleepy",
-            "good night",
-        ),
-    ),
-    (
         "sad",
         (
             "tiếc quá",
@@ -146,6 +67,16 @@ _RULES: list[tuple[str, tuple[str, ...]]] = [
             "đáng buồn",
             "không làm được",
             "thất vọng",
+            "hu hu",
+            "huhu",
+            "hức",
+            "oà khóc",
+            "khóc nức",
+            "khóc òa",
+            "khóc mất",
+            "rơi nước mắt",
+            "crying",
+            "sobbing",
             "sorry",
             "sad",
         ),

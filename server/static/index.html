@@ -106,6 +106,21 @@
       border: 1px solid var(--border);
       color: var(--text);
     }
+    button.active {
+      background: linear-gradient(135deg, #ec4899, #db2777);
+    }
+    .board-bar {
+      display: flex;
+      gap: 8px;
+      margin: 0 0 12px;
+      flex-wrap: wrap;
+      align-items: center;
+      padding: 10px 12px;
+      background: var(--panel2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+    }
+    .board-bar input { width: auto; flex: 1; min-width: 160px; padding: 7px 10px; }
     button:hover { opacity: 0.92; }
     .pill {
       display: inline-block;
@@ -257,6 +272,15 @@
           <div class="stat"><div class="k">Thiết bị & Công cụ MCP</div><div class="v" id="devInfo">Chưa kết nối</div></div>
         </div>
 
+        <div class="board-bar">
+          <button id="btnClock" class="secondary" onclick="toggleClock()">🕒 Mở Đồng Hồ</button>
+          <button id="btnFocus" class="secondary" onclick="toggleFocus()">🍅 Focus 25p</button>
+          <input id="noteText" placeholder="Ghim lên bảng (vd: Họp lúc 15h)..." />
+          <input id="noteTime" placeholder="HH:MM" style="flex:0 0 82px;min-width:82px" />
+          <button class="secondary" onclick="pinNote()">📌 Ghim</button>
+          <button class="secondary" onclick="clearNote()">🗑 Xóa</button>
+        </div>
+
         <div class="chat-log" id="chatLog"></div>
 
         <div class="chat-input-bar">
@@ -318,10 +342,12 @@
         dot.classList.add("online");
         label.textContent = `ESP32 Online (${devs[0].tools.length} MCP tools)`;
         document.getElementById("devInfo").textContent = `${devs[0].device_id} • Gemini=${devs[0].gemini_connected ? "OK" : "Connecting"}`;
+        syncBoardUI(devs[0]);
       } else {
         dot.classList.remove("online");
         label.textContent = "Chưa có ESP32 kết nối";
         document.getElementById("devInfo").textContent = "Đang chờ ESP32 gọi /ota/ hoặc /ws";
+        syncBoardUI({ clock_mode: false, focus_active: false, note_text: "", note_remind_at: "" });
       }
       if (st.latest_image_ts) {
         document.getElementById("latestImg").src = `/api/latest-image?t=${st.latest_image_ts}`;
@@ -374,6 +400,64 @@
       }
     }
 
+    let boardState = { clock_mode: false, focus_active: false, note_text: "", note_remind_at: "" };
+
+    function syncBoardUI(st) {
+      boardState = { ...boardState, ...st };
+      const btnClock = document.getElementById("btnClock");
+      const btnFocus = document.getElementById("btnFocus");
+      btnClock.textContent = boardState.clock_mode ? "🕒 Tắt Đồng Hồ" : "🕒 Mở Đồng Hồ";
+      btnClock.classList.toggle("active", !!boardState.clock_mode);
+      btnFocus.textContent = boardState.focus_active ? "⏹ Dừng Focus" : "🍅 Focus 25p";
+      btnFocus.classList.toggle("active", !!boardState.focus_active);
+    }
+
+    async function toggleClock() {
+      const res = await fetch("/api/clock-mode", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled: !boardState.clock_mode }),
+      });
+      const data = await res.json();
+      if (!data.ok) addLog("err", data.error || "Lỗi bật/tắt đồng hồ");
+    }
+
+    async function toggleFocus() {
+      const action = boardState.focus_active ? "stop" : "start";
+      const res = await fetch("/api/focus", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action, work_minutes: 25, break_minutes: 5 }),
+      });
+      const data = await res.json();
+      if (!data.ok) addLog("err", data.error || "Lỗi điều khiển Focus");
+    }
+
+    async function pinNote() {
+      const text = document.getElementById("noteText").value.trim();
+      if (!text) return;
+      const remind_at = document.getElementById("noteTime").value.trim();
+      const res = await fetch("/api/note", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text, remind_at }),
+      });
+      const data = await res.json();
+      if (!data.ok) addLog("err", data.error || "Lỗi ghim ghi chú");
+    }
+
+    async function clearNote() {
+      document.getElementById("noteText").value = "";
+      document.getElementById("noteTime").value = "";
+      const res = await fetch("/api/note", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: "" }),
+      });
+      const data = await res.json();
+      if (!data.ok) addLog("err", data.error || "Lỗi xóa ghi chú");
+    }
+
     async function sendTestText() {
       const input = document.getElementById("testPrompt");
       const text = input.value.trim();
@@ -414,6 +498,8 @@
         document.getElementById("imgQuestion").textContent = ev.question || "-";
         document.getElementById("imgAnalysis").textContent = ev.analysis || "";
         addLog("sys", `📷 Camera (${ev.size} bytes): ${ev.question}`);
+      } else if (ev.type === "board") {
+        syncBoardUI(ev);
       } else if (ev.type === "status") {
         addLog("sys", ev.connected ? `✅ ESP32 kết nối (${ev.model}, ${ev.tools} tools)` : "🔌 ESP32 đã ngắt kết nối");
         loadStatus();
