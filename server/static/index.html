@@ -274,7 +274,9 @@
 
         <div class="board-bar">
           <button id="btnClock" class="secondary" onclick="toggleClock()">🕒 Mở Đồng Hồ</button>
-          <button id="btnFocus" class="secondary" onclick="toggleFocus()">🍅 Focus 25p</button>
+          <button id="btnFocus" class="secondary" onclick="toggleFocus()">🍅 Focus</button>
+          <input id="focusWorkMin" type="number" min="1" max="120" value="25" title="Phút tập trung" style="flex:0 0 54px;min-width:54px" />
+          <input id="focusBreakMin" type="number" min="0" max="60" value="5" title="Phút nghỉ (0 = về bình thường)" style="flex:0 0 50px;min-width:50px" />
           <input id="noteText" placeholder="Ghim lên bảng (vd: Họp lúc 15h)..." />
           <input id="noteTime" placeholder="HH:MM" style="flex:0 0 82px;min-width:82px" />
           <button class="secondary" onclick="pinNote()">📌 Ghim</button>
@@ -428,7 +430,7 @@
       const btnFocus = document.getElementById("btnFocus");
       btnClock.textContent = boardState.clock_mode ? "🕒 Tắt Đồng Hồ" : "🕒 Mở Đồng Hồ";
       btnClock.classList.toggle("active", !!boardState.clock_mode);
-      btnFocus.textContent = boardState.focus_active ? "⏹ Dừng Focus" : "🍅 Focus 25p";
+      btnFocus.textContent = boardState.focus_active ? "⏹ Dừng Focus" : "🍅 Focus";
       btnFocus.classList.toggle("active", !!boardState.focus_active);
     }
 
@@ -447,10 +449,14 @@
     async function toggleFocus() {
       await runBoardAction(async () => {
         const action = boardState.focus_active ? "stop" : "start";
+        const workInput = parseInt(document.getElementById("focusWorkMin").value, 10);
+        const breakInput = parseInt(document.getElementById("focusBreakMin").value, 10);
+        const work_minutes = Number.isFinite(workInput) ? Math.max(1, Math.min(120, workInput)) : 25;
+        const break_minutes = Number.isFinite(breakInput) ? Math.max(0, Math.min(60, breakInput)) : 5;
         const res = await fetch("/api/focus", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ action, work_minutes: 25, break_minutes: 5 }),
+          body: JSON.stringify({ action, work_minutes, break_minutes }),
         });
         const data = await res.json();
         if (!data.ok) addLog("err", data.error || "Lỗi điều khiển Focus");

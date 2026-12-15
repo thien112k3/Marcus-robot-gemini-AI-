@@ -370,7 +370,10 @@ void SmartCameraController::StartFocus(int work_minutes, int break_minutes, int 
         focus_total_sec_ = work_minutes * 60;
         focus_remaining_sec_ = focus_total_sec_;
         break_minutes_ = break_minutes;
-        break_wait_sec_ = 0;
+        celebrate_trigger_sent_ = false;
+        celebrate_saw_speaking_ = false;
+        celebrate_elapsed_sec_ = 0;
+        celebrate_after_speech_sec_ = 0;
         focus_next_check_sec_ = focus_interval_sec_;
         focus_phase_ = FocusPhase::kFocus;
         focus_active_ = true;
@@ -389,7 +392,10 @@ void SmartCameraController::StopFocus() {
         focus_phase_ = FocusPhase::kIdle;
         focus_total_sec_ = 0;
         focus_remaining_sec_ = 0;
-        break_wait_sec_ = 0;
+        celebrate_trigger_sent_ = false;
+        celebrate_saw_speaking_ = false;
+        celebrate_elapsed_sec_ = 0;
+        celebrate_after_speech_sec_ = 0;
         focus_next_check_sec_ = 0;
     }
     if (!was_active) {
@@ -410,7 +416,10 @@ void SmartCameraController::SetClockMode(bool enabled) {
             focus_phase_ = FocusPhase::kIdle;
             focus_total_sec_ = 0;
             focus_remaining_sec_ = 0;
-            break_wait_sec_ = 0;
+            celebrate_trigger_sent_ = false;
+            celebrate_saw_speaking_ = false;
+            celebrate_elapsed_sec_ = 0;
+            celebrate_after_speech_sec_ = 0;
             focus_next_check_sec_ = 0;
         }
     }
@@ -478,8 +487,8 @@ std::string SmartCameraController::GetFocusStatusJson() const {
     const char* phase_str = "idle";
     if (focus_phase_ == FocusPhase::kFocus) {
         phase_str = "focus";
-    } else if (focus_phase_ == FocusPhase::kBreakWait) {
-        phase_str = "break_wait";
+    } else if (focus_phase_ == FocusPhase::kCelebrate) {
+        phase_str = "celebrate";
     } else if (focus_phase_ == FocusPhase::kBreak) {
         phase_str = "break";
     }
@@ -579,24 +588,39 @@ void SmartCameraController::OnOneSecondTick() {
         }
     }
     if (!expired_note_text.empty()) {
-        Application::GetInstance().Schedule([this, expired_note_text]() {
+        std::string safe_note;
+        safe_note.reserve(expired_note_text.size());
+        for (char c : expired_note_text) {
+            if (c == '"' || c == '\\' || c == '\n' || c == '\r') {
+                safe_note.push_back(' ');
+            } else {
+                safe_note.push_back(c);
+            }
+        }
+        Application::GetInstance().Schedule([this, expired_note_text, safe_note]() {
             RefreshBoardDisplay();
             auto& app = Application::GetInstance();
             app.PlaySound(Lang::Sounds::OGG_POPUP);
-            if (app.GetDeviceState() == kDeviceStateIdle) {
+            auto st = app.GetDeviceState();
+            if (st == kDeviceStateIdle || st == kDeviceStateNotifying ||
+                st == kDeviceStateListening) {
                 CloseViewfinder();
-                app.WakeWordInvoke("Nhắc hẹn: " + expired_note_text);
+                app.TriggerServerEvent("Nhắc hẹn: " + safe_note);
             } else if (display_ != nullptr) {
                 display_->ShowNotification("Nhắc hẹn: " + expired_note_text, 5000);
             }
         });
     }
 
-    // 3. Pomodoro Focus, Break & Large Clock Signboard Tick
+    // 3. Pomodoro Focus, Celebration, Break & Large Clock Signboard Tick
     bool should_refresh_board = false;
     bool focus_just_finished = false;
+    bool trigger_celebrate_now = false;
+    bool send_celebrate_trigger = false;
+    bool celebrate_return_normal = false;
     bool break_just_finished = false;
     bool run_posture_check = false;
+    int finished_break_minutes = 0;
 
     {
         std::lock_guard<std::mutex> lock(board_mutex_);
@@ -606,12 +630,18 @@ void SmartCameraController::OnOneSecondTick() {
             }
             if (focus_remaining_sec_ <= 0) {
                 focus_just_finished = true;
-                if (break_minutes_ > 0) {
-                    focus_phase_ = FocusPhase::kBreakWait;
-                    break_wait_sec_ = 10;
+                focus_phase_ = FocusPhase::kCelebrate;
+                focus_active_ = (break_minutes_ > 0);
+                celebrate_saw_speaking_ = false;
+                celebrate_elapsed_sec_ = 0;
+                celebrate_after_speech_sec_ = 0;
+                finished_break_minutes = break_minutes_;
+                auto dev_state = Application::GetInstance().GetDeviceState();
+                if (dev_state != kDeviceStateSpeaking) {
+                    celebrate_trigger_sent_ = true;
+                    trigger_celebrate_now = true;
                 } else {
-                    focus_phase_ = FocusPhase::kIdle;
-                    focus_active_ = false;
+                    celebrate_trigger_sent_ = false;
                 }
             } else {
                 should_refresh_board = true;
@@ -623,15 +653,47 @@ void SmartCameraController::OnOneSecondTick() {
                     run_posture_check = true;
                 }
             }
-        } else if (focus_phase_ == FocusPhase::kBreakWait) {
-            if (break_wait_sec_ > 0) {
-                break_wait_sec_--;
+        } else if (focus_phase_ == FocusPhase::kCelebrate) {
+            auto dev_state = Application::GetInstance().GetDeviceState();
+            celebrate_elapsed_sec_++;
+            bool celebrate_finished = false;
+
+            if (!celebrate_trigger_sent_) {
+                if (dev_state != kDeviceStateSpeaking || celebrate_elapsed_sec_ >= 5) {
+                    celebrate_trigger_sent_ = true;
+                    send_celebrate_trigger = true;
+                    celebrate_elapsed_sec_ = 0;
+                    finished_break_minutes = break_minutes_;
+                }
+            } else {
+                if (dev_state == kDeviceStateSpeaking) {
+                    celebrate_saw_speaking_ = true;
+                    celebrate_after_speech_sec_ = 0;
+                    if (celebrate_elapsed_sec_ >= 45) {
+                        celebrate_finished = true;
+                    }
+                } else if (celebrate_saw_speaking_) {
+                    celebrate_after_speech_sec_++;
+                    if (celebrate_after_speech_sec_ >= 1) {
+                        celebrate_finished = true;
+                    }
+                } else if (celebrate_elapsed_sec_ >= 12) {
+                    celebrate_finished = true;
+                }
             }
-            if (break_wait_sec_ <= 0) {
-                focus_phase_ = FocusPhase::kBreak;
-                focus_total_sec_ = break_minutes_ * 60;
-                focus_remaining_sec_ = focus_total_sec_;
-                should_refresh_board = true;
+
+            if (celebrate_finished) {
+                if (break_minutes_ > 0) {
+                    focus_phase_ = FocusPhase::kBreak;
+                    focus_active_ = true;
+                    focus_total_sec_ = break_minutes_ * 60;
+                    focus_remaining_sec_ = focus_total_sec_;
+                    should_refresh_board = true;
+                } else {
+                    focus_phase_ = FocusPhase::kIdle;
+                    focus_active_ = false;
+                    celebrate_return_normal = true;
+                }
             }
         } else if (focus_phase_ == FocusPhase::kBreak) {
             if (focus_remaining_sec_ > 0) {
@@ -651,31 +713,56 @@ void SmartCameraController::OnOneSecondTick() {
     }
 
     if (focus_just_finished) {
-        Application::GetInstance().Schedule([this]() {
+        Application::GetInstance().Schedule([this, trigger_celebrate_now, finished_break_minutes]() {
             if (display_ != nullptr) {
-                display_->HideBoard();
-                display_->SetEmotion("happy");
+                display_->HideBoard(false);
             }
+            CloseViewfinder();
             auto& app = Application::GetInstance();
+            app.SetActiveEmotion("happy", false);
             app.PlaySound(Lang::Sounds::OGG_POPUP);
-            if (app.GetDeviceState() == kDeviceStateIdle) {
-                CloseViewfinder();
-                app.WakeWordInvoke("Hết giờ");
-            } else if (display_ != nullptr) {
-                display_->ShowNotification("Hết giờ Focus! Nghỉ giải lao nhé", 5000);
+            if (trigger_celebrate_now) {
+                app.TriggerServerEvent("Hết giờ|break=" + std::to_string(finished_break_minutes));
             }
+        });
+        return;
+    }
+
+    if (send_celebrate_trigger) {
+        Application::GetInstance().Schedule([finished_break_minutes]() {
+            auto& app = Application::GetInstance();
+            if (app.GetDeviceState() == kDeviceStateSpeaking) {
+                app.AbortSpeaking(kAbortReasonNone);
+            }
+            app.SetActiveEmotion("happy", false);
+            app.TriggerServerEvent("Hết giờ|break=" + std::to_string(finished_break_minutes));
+        });
+        return;
+    }
+
+    if (celebrate_return_normal) {
+        Application::GetInstance().Schedule([this]() {
+            auto& app = Application::GetInstance();
+            if (app.GetDeviceState() != kDeviceStateSpeaking) {
+                app.SetActiveEmotion("neutral", false);
+            }
+            RefreshBoardDisplay();
         });
         return;
     }
 
     if (break_just_finished) {
         Application::GetInstance().Schedule([this]() {
+            auto& app = Application::GetInstance();
             if (display_ != nullptr) {
-                display_->HideBoard();
-                display_->SetEmotion("happy");
+                display_->HideBoard(true);
                 display_->ShowNotification("Hết giờ nghỉ giải lao!", 4000);
             }
-            Application::GetInstance().PlaySound(Lang::Sounds::OGG_POPUP);
+            app.SetActiveEmotion("neutral", false);
+            app.PlaySound(Lang::Sounds::OGG_POPUP);
+            if (app.GetDeviceState() == kDeviceStateListening) {
+                app.TriggerServerEvent("Hết giờ nghỉ");
+            }
             RefreshBoardDisplay();
         });
         return;
@@ -788,8 +875,9 @@ void SmartCameraController::InitializeTools() {
 
     mcp.AddTool(
         "self.focus.start",
-        "Start Pomodoro study/work focus mode showing a large countdown board on screen with periodic posture checks, followed by a break countdown. "
-        "Args: `work_minutes` (1-120, default 25), `break_minutes` (0-60, default 5), and `check_interval_minutes` (1-30, default 5).",
+        "Start Pomodoro study/work focus mode showing a large countdown board on screen with periodic posture checks, "
+        "optionally followed by a break countdown. "
+        "Args: `work_minutes` (1-120, default 25), `break_minutes` (0-60, default 5; pass 0 to return to normal right after congratulation instead of starting a break), and `check_interval_minutes` (1-30, default 5).",
         PropertyList({
             Property("work_minutes", kPropertyTypeInteger, 25, 1, 120),
             Property("break_minutes", kPropertyTypeInteger, 5, 0, 60),

@@ -184,6 +184,8 @@ class DeviceSession:
         self._last_emotion_check_len = 0
         self._text_send_until = 0.0
         self._reconnecting_gemini = False
+        self._pending_detect_texts: list[str] = []
+        self._fast_emotion_reset = False
         self.clock_mode = False
         self.note_text = ""
         self.note_remind_at = ""
@@ -617,6 +619,73 @@ class DeviceSession:
                 "model": cfg["live_model"],
             }
         )
+        if self._pending_detect_texts:
+            pending = list(self._pending_detect_texts)
+            self._pending_detect_texts.clear()
+            for det_text in pending:
+                await self._dispatch_detect_to_gemini(det_text)
+
+    @staticmethod
+    def _parse_focus_break_minutes(det_text: str) -> int:
+        if "|break=" in det_text:
+            raw = det_text.split("|break=", 1)[1].strip()
+            with contextlib.suppress(ValueError):
+                return max(0, min(60, int(raw)))
+        return 5
+
+    async def handle_detect_event(self, det_text: str) -> None:
+        if det_text.startswith("Hết giờ nghỉ"):
+            self.focus_active = False
+            await self.broadcast_board_state()
+            return
+        if det_text == "Hết giờ" or det_text.startswith("Hết giờ|"):
+            break_min = self._parse_focus_break_minutes(det_text)
+            self.focus_active = break_min > 0
+            await self.broadcast_board_state()
+            self._pinned_emotion = None
+            self._turn_emotion_locked = True
+            self._fast_emotion_reset = True
+            await self._send_emotion("happy", force=True, hold=False)
+        elif det_text.startswith("Nhắc hẹn:"):
+            self.note_text = ""
+            self.note_remind_at = ""
+            await self.broadcast_board_state()
+        else:
+            return
+
+        if self.gemini and self.gemini.is_connected:
+            await self._dispatch_detect_to_gemini(det_text)
+        else:
+            self._pending_detect_texts.append(det_text)
+
+    async def _dispatch_detect_to_gemini(self, det_text: str) -> None:
+        if not (self.gemini and self.gemini.is_connected):
+            return
+        if det_text == "Hết giờ" or det_text.startswith("Hết giờ|"):
+            break_min = self._parse_focus_break_minutes(det_text)
+            self._pinned_emotion = None
+            self._turn_emotion_locked = True
+            self._fast_emotion_reset = True
+            self._text_send_until = time.monotonic() + 1.5
+            await self._send_emotion("happy", force=True, hold=False)
+            if break_min > 0:
+                prompt = (
+                    f"Hết giờ tập trung Pomodoro rồi! Hãy chúc mừng tôi hoàn thành phiên tập trung thật ngắn gọn, "
+                    f"hào hứng bằng tiếng Việt (1-2 câu) và nhắc tôi nghỉ giải lao {break_min} phút. Không cần gọi tool."
+                )
+            else:
+                prompt = (
+                    "Hết giờ tập trung Pomodoro rồi! Hãy chúc mừng tôi hoàn thành phiên tập trung thật ngắn gọn, "
+                    "hào hứng bằng tiếng Việt (1-2 câu). Không nhắc nghỉ giải lao và không cần gọi tool."
+                )
+            await self.gemini.send_client_text(prompt, end_of_turn=True)
+        elif det_text.startswith("Nhắc hẹn:"):
+            note_body = det_text[len("Nhắc hẹn:") :].strip()
+            self._text_send_until = time.monotonic() + 1.5
+            await self.gemini.send_client_text(
+                f"Đến giờ nhắc hẹn rồi! Hãy nhắc người dùng thật ngắn gọn, tự nhiên bằng tiếng Việt: {note_body}",
+                end_of_turn=True,
+            )
 
     async def _audio_pacer_loop(self) -> None:
         burst_remaining = 0
@@ -680,7 +749,11 @@ class DeviceSession:
                                 {"session_id": self.session_id, "type": "tts", "state": "stop"}
                             )
                             if self._pinned_emotion is None and self._last_sent_emotion != "neutral":
-                                self._schedule_emotion_reset(3.0)
+                                reset_delay = 0.8 if self._fast_emotion_reset else 3.0
+                                self._fast_emotion_reset = False
+                                self._schedule_emotion_reset(reset_delay)
+                            else:
+                                self._fast_emotion_reset = False
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -871,22 +944,8 @@ async def device_ws(ws: WebSocket) -> None:
                     logger.info("[%s] Listen detect: %s", session_id, det_text)
                     if det_text == "Chụp ảnh đi":
                         asyncio.create_task(session.trigger_direct_capture())
-                    elif det_text == "Hết giờ":
-                        session.focus_active = False
-                        await session.broadcast_board_state()
-                        if session.gemini and session.gemini.is_connected:
-                            await session.gemini.send_client_text(
-                                "Hết giờ tập trung Pomodoro rồi! Hãy chúc mừng tôi ngắn gọn và nhắc tôi đứng dậy nghỉ ngơi 5 phút bằng tiếng Việt thật vui vẻ."
-                            )
-                    elif det_text.startswith("Nhắc hẹn:"):
-                        session.note_text = ""
-                        session.note_remind_at = ""
-                        await session.broadcast_board_state()
-                        note_body = det_text[len("Nhắc hẹn:") :].strip()
-                        if session.gemini and session.gemini.is_connected:
-                            await session.gemini.send_client_text(
-                                f"Đến giờ nhắc hẹn rồi! Hãy nhắc người dùng thật ngắn gọn, tự nhiên bằng tiếng Việt: {note_body}"
-                            )
+                    else:
+                        await session.handle_detect_event(det_text)
                 elif state == "stop":
                     logger.debug("[%s] Listen stop", session_id)
             elif msg_type == "goodbye":
@@ -1150,7 +1209,8 @@ async def set_focus_api(request: Request) -> JSONResponse:
     body = await request.json()
     action = str((body or {}).get("action") or "start").strip().lower()
     work_minutes = max(1, min(120, int((body or {}).get("work_minutes") or 25)))
-    break_minutes = max(0, min(60, int((body or {}).get("break_minutes") or 5)))
+    raw_break = (body or {}).get("break_minutes")
+    break_minutes = 5 if raw_break is None or raw_break == "" else max(0, min(60, int(raw_break)))
     session = get_target_session()
     if session is None:
         return JSONResponse(

@@ -61,7 +61,7 @@ private:
     enum class FocusPhase {
         kIdle,
         kFocus,
-        kBreakWait,
+        kCelebrate,
         kBreak,
     };
 
@@ -89,7 +89,10 @@ private:
     int focus_total_sec_ = 0;
     int focus_remaining_sec_ = 0;
     int break_minutes_ = 5;
-    int break_wait_sec_ = 0;
+    bool celebrate_trigger_sent_ = false;
+    bool celebrate_saw_speaking_ = false;
+    int celebrate_elapsed_sec_ = 0;
+    int celebrate_after_speech_sec_ = 0;
     int focus_interval_sec_ = 300;
     int focus_next_check_sec_ = 0;
 

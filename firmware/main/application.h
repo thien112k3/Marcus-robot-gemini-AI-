@@ -112,6 +112,8 @@ public:
 
     void Reboot();
     void WakeWordInvoke(const std::string& wake_word);
+    void TriggerServerEvent(const std::string& event_text);
+    void SetActiveEmotion(const std::string& emotion, bool hold = false);
     bool UpgradeFirmware(const std::string& url, const std::string& version = "");
     bool CanEnterSleepMode();
     void SendMcpMessage(const std::string& payload);

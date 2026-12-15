@@ -1046,7 +1046,8 @@ void Application::ContinueWakeWordInvoke(const std::string& wake_word) {
     ESP_LOGI(TAG, "Wake word detected: %s", wake_word.c_str());
     if (protocol_->server_audio_format() == "pcm") {
         protocol_->SendWakeWordDetected(wake_word);
-        if (wake_word != "Chụp ảnh đi" && wake_word != "Hết giờ") {
+        if (wake_word != "Chụp ảnh đi" && wake_word.rfind("Hết giờ", 0) != 0 &&
+            wake_word.rfind("Nhắc hẹn:", 0) != 0) {
             play_popup_on_listening_ = true;
         }
         SetListeningMode(GetDefaultListeningMode());
@@ -1107,7 +1108,8 @@ void Application::HandleStateChangedEvent() {
             break;
         case kDeviceStateConnecting:
             display->SetStatus(Lang::Strings::CONNECTING);
-            if (!emotion_hold_) {
+            if (!emotion_hold_ &&
+                (active_emotion_ == "sleepy" || active_emotion_ == "greeting")) {
                 active_emotion_ = "neutral";
                 display->SetEmotion("neutral");
             }
@@ -1467,6 +1469,47 @@ void Application::WakeWordInvoke(const std::string& wake_word) {
             }
         });
     }
+}
+
+void Application::SetActiveEmotion(const std::string& emotion, bool hold) {
+    Schedule([this, emotion, hold]() {
+        emotion_hold_ = (emotion == "neutral") ? false : hold;
+        active_emotion_ = emotion;
+        auto display = Board::GetInstance().GetDisplay();
+        if (display == nullptr) {
+            return;
+        }
+        if (emotion == "neutral" && !emotion_hold_ && GetDeviceState() == kDeviceStateSpeaking) {
+            if (!display->SetEmotion("speaking")) {
+                display->SetEmotion("neutral");
+            }
+        } else {
+            display->SetEmotion(emotion.c_str());
+        }
+    });
+}
+
+void Application::TriggerServerEvent(const std::string& event_text) {
+    if (!protocol_) {
+        return;
+    }
+    Schedule([this, event_text]() {
+        if (!protocol_) {
+            return;
+        }
+        auto state = GetDeviceState();
+        if (state == kDeviceStateIdle) {
+            BeginWakeWordInvoke(event_text);
+        } else if (state == kDeviceStateNotifying) {
+            StopNotification();
+            BeginWakeWordInvoke(event_text);
+        } else if (state == kDeviceStateListening && protocol_->IsAudioChannelOpened()) {
+            ESP_LOGI(TAG, "Sending server event while listening: %s", event_text.c_str());
+            protocol_->SendWakeWordDetected(event_text);
+        } else {
+            ESP_LOGW(TAG, "Ignoring server event '%s' in state %d", event_text.c_str(), (int)state);
+        }
+    });
 }
 
 bool Application::CanEnterSleepMode() {

@@ -19,7 +19,7 @@ DEFAULT_SYSTEM_PROMPT = (
     "Khi người dùng yêu cầu giữ một biểu cảm cho đến khi nói dừng, gọi `set_robot_emotion(emotion=..., hold=true)`; khi người dùng nói dừng hoặc quay về bình thường, gọi `set_robot_emotion(emotion=\"neutral\", hold=false)`. "
     "Khi người dùng nói mở/tắt đồng hồ lớn, gọi `self__screen__set_clock_mode(enabled=true/false)`. "
     "Khi người dùng nói ghim ghi chú hoặc nhắc hẹn (ví dụ 'ghim lên bảng: Họp lúc 15h' hoặc 'nhắc tôi uống nước lúc 16:30'), gọi `self__screen__set_note(text=..., remind_at=..., duration_minutes=...)`; khi nói xóa/bỏ ghi chú, gọi `self__screen__clear_note`. "
-    "Khi người dùng nói tập trung / Pomodoro (ví dụ 'tập trung 25 phút'), gọi `self__focus__start(work_minutes=..., break_minutes=...)`. "
+    "Khi người dùng nói tập trung / Pomodoro (ví dụ 'tập trung 25 phút'), gọi `self__focus__start(work_minutes=..., break_minutes=...)` (nếu người dùng không muốn nghỉ giải lao sau khi xong hoặc bảo xong thì về bình thường, đặt `break_minutes=0`; mặc định `break_minutes=5`). "
     "Sau khi gọi công cụ, chỉ trả lời ngắn gọn MỘT lần bằng tiếng Việt, KHÔNG lặp lại câu trả lời. "
     "Khi người dùng hỏi về đồ vật, chữ viết, công thức hoặc mã QR trước mặt, hãy gọi công cụ camera phù hợp. "
     "Khi nhận được trường `vision_analysis` từ công cụ camera, hãy trả lời ĐÚNG 100% theo nội dung quan sát trong `vision_analysis`, "
