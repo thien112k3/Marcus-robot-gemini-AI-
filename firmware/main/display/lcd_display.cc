@@ -1002,7 +1002,6 @@ void LcdDisplay::SetupUI() {
 
     board_sub_label_ = lv_label_create(board_overlay_);
     lv_obj_set_width(board_sub_label_, 114);
-    lv_obj_set_style_text_font(board_sub_label_, text_font, 0);
     lv_obj_set_style_text_color(board_sub_label_, lv_color_hex(0xFF69B4), 0);
     lv_obj_set_style_text_align(board_sub_label_, LV_TEXT_ALIGN_CENTER, 0);
     lv_label_set_long_mode(board_sub_label_, LV_LABEL_LONG_SCROLL_CIRCULAR);
@@ -1034,7 +1033,6 @@ void LcdDisplay::SetupUI() {
 
     board_note_title_label_ = lv_label_create(board_overlay_);
     lv_obj_set_width(board_note_title_label_, 114);
-    lv_obj_set_style_text_font(board_note_title_label_, text_font, 0);
     lv_obj_set_style_text_color(board_note_title_label_, lv_color_hex(0xFF2E93), 0);
     lv_obj_set_style_text_align(board_note_title_label_, LV_TEXT_ALIGN_CENTER, 0);
     lv_label_set_text(board_note_title_label_, "");
@@ -1044,7 +1042,6 @@ void LcdDisplay::SetupUI() {
     board_note_body_label_ = lv_label_create(board_overlay_);
     lv_obj_set_width(board_note_body_label_, 114);
     lv_obj_set_style_max_height(board_note_body_label_, 38, 0);
-    lv_obj_set_style_text_font(board_note_body_label_, text_font, 0);
     lv_obj_set_style_text_color(board_note_body_label_, lv_color_hex(0x1F2937), 0);
     lv_obj_set_style_text_align(board_note_body_label_, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_line_space(board_note_body_label_, 0, 0);
@@ -1827,6 +1824,21 @@ void LcdDisplay::SetTheme(Theme* theme) {
     lv_obj_set_style_text_font(screen, text_font, 0);
     if (clock_label_ != nullptr) {
         lv_obj_set_style_text_font(clock_label_, text_font, 0);
+    }
+    if (board_sub_label_ != nullptr) {
+        lv_obj_set_style_text_font(board_sub_label_, text_font, 0);
+    }
+    if (board_note_title_label_ != nullptr) {
+        lv_obj_set_style_text_font(board_note_title_label_, text_font, 0);
+    }
+    if (board_note_body_label_ != nullptr) {
+        lv_obj_set_style_text_font(board_note_body_label_, text_font, 0);
+    }
+    if (live_cam_banner_label_ != nullptr) {
+        lv_obj_set_style_text_font(live_cam_banner_label_, text_font, 0);
+    }
+    if (live_cam_hint_label_ != nullptr) {
+        lv_obj_set_style_text_font(live_cam_hint_label_, text_font, 0);
     }
 
     if (status_dot_ != nullptr) {
