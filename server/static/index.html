@@ -401,6 +401,26 @@
     }
 
     let boardState = { clock_mode: false, focus_active: false, note_text: "", note_remind_at: "" };
+    let boardBusy = false;
+
+    function setBoardButtonsDisabled(disabled) {
+      document.querySelectorAll(".board-bar button").forEach((btn) => {
+        btn.disabled = disabled;
+        btn.style.opacity = disabled ? "0.6" : "";
+      });
+    }
+
+    async function runBoardAction(fn) {
+      if (boardBusy) return;
+      boardBusy = true;
+      setBoardButtonsDisabled(true);
+      try {
+        await fn();
+      } finally {
+        boardBusy = false;
+        setBoardButtonsDisabled(false);
+      }
+    }
 
     function syncBoardUI(st) {
       boardState = { ...boardState, ...st };
@@ -413,49 +433,57 @@
     }
 
     async function toggleClock() {
-      const res = await fetch("/api/clock-mode", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ enabled: !boardState.clock_mode }),
+      await runBoardAction(async () => {
+        const res = await fetch("/api/clock-mode", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ enabled: !boardState.clock_mode }),
+        });
+        const data = await res.json();
+        if (!data.ok) addLog("err", data.error || "Lỗi bật/tắt đồng hồ");
       });
-      const data = await res.json();
-      if (!data.ok) addLog("err", data.error || "Lỗi bật/tắt đồng hồ");
     }
 
     async function toggleFocus() {
-      const action = boardState.focus_active ? "stop" : "start";
-      const res = await fetch("/api/focus", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action, work_minutes: 25, break_minutes: 5 }),
+      await runBoardAction(async () => {
+        const action = boardState.focus_active ? "stop" : "start";
+        const res = await fetch("/api/focus", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action, work_minutes: 25, break_minutes: 5 }),
+        });
+        const data = await res.json();
+        if (!data.ok) addLog("err", data.error || "Lỗi điều khiển Focus");
       });
-      const data = await res.json();
-      if (!data.ok) addLog("err", data.error || "Lỗi điều khiển Focus");
     }
 
     async function pinNote() {
       const text = document.getElementById("noteText").value.trim();
       if (!text) return;
       const remind_at = document.getElementById("noteTime").value.trim();
-      const res = await fetch("/api/note", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text, remind_at }),
+      await runBoardAction(async () => {
+        const res = await fetch("/api/note", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text, remind_at }),
+        });
+        const data = await res.json();
+        if (!data.ok) addLog("err", data.error || "Lỗi ghim ghi chú");
       });
-      const data = await res.json();
-      if (!data.ok) addLog("err", data.error || "Lỗi ghim ghi chú");
     }
 
     async function clearNote() {
       document.getElementById("noteText").value = "";
       document.getElementById("noteTime").value = "";
-      const res = await fetch("/api/note", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text: "" }),
+      await runBoardAction(async () => {
+        const res = await fetch("/api/note", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text: "" }),
+        });
+        const data = await res.json();
+        if (!data.ok) addLog("err", data.error || "Lỗi xóa ghi chú");
       });
-      const data = await res.json();
-      if (!data.ok) addLog("err", data.error || "Lỗi xóa ghi chú");
     }
 
     async function sendTestText() {

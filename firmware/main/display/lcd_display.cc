@@ -347,6 +347,9 @@ LcdDisplay::~LcdDisplay() {
     // Clean up GIF controller
     if (gif_controller_) {
         gif_controller_->Stop();
+        if (emoji_image_ != nullptr) {
+            lv_image_set_src(emoji_image_, nullptr);
+        }
         gif_controller_.reset();
     }
 
@@ -1587,6 +1590,9 @@ bool LcdDisplay::PlayGifAssetLocked(const std::string& asset_name, bool play_onc
 
     if (gif_controller_) {
         gif_controller_->Stop();
+        if (emoji_image_ != nullptr) {
+            lv_image_set_src(emoji_image_, nullptr);
+        }
         gif_controller_.reset();
     }
 
@@ -2004,20 +2010,28 @@ void LcdDisplay::ShowClockBoard(const char* time_text, const char* date_text) {
         return;
     }
     DisplayLockGuard lock(this);
-    board_mode_.store(BoardMode::kClock);
+    BoardMode prev = board_mode_.exchange(BoardMode::kClock);
     EnsureClockBoardGifLocked();
 
-    lv_obj_remove_flag(board_big_label_, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_set_style_text_color(board_big_label_, lv_color_hex(0xFF2E93), 0);
-    lv_label_set_text(board_big_label_, time_text ? time_text : "--:--");
-
-    lv_obj_remove_flag(board_sub_label_, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_set_style_text_color(board_sub_label_, lv_color_hex(0xFF69B4), 0);
-    lv_label_set_text(board_sub_label_, date_text ? date_text : "");
-
-    lv_obj_add_flag(board_bar_track_, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_add_flag(board_note_title_label_, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_add_flag(board_note_body_label_, LV_OBJ_FLAG_HIDDEN);
+    const char* new_time = time_text ? time_text : "--:--";
+    const char* new_date = date_text ? date_text : "";
+    if (prev != BoardMode::kClock) {
+        lv_obj_remove_flag(board_big_label_, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_style_text_color(board_big_label_, lv_color_hex(0xFF2E93), 0);
+        lv_obj_remove_flag(board_sub_label_, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_style_text_color(board_sub_label_, lv_color_hex(0xFF69B4), 0);
+        lv_obj_add_flag(board_bar_track_, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(board_note_title_label_, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(board_note_body_label_, LV_OBJ_FLAG_HIDDEN);
+    }
+    const char* cur_time = lv_label_get_text(board_big_label_);
+    if (!cur_time || strcmp(cur_time, new_time) != 0) {
+        lv_label_set_text(board_big_label_, new_time);
+    }
+    const char* cur_date = lv_label_get_text(board_sub_label_);
+    if (!cur_date || strcmp(cur_date, new_date) != 0) {
+        lv_label_set_text(board_sub_label_, new_date);
+    }
 }
 
 void LcdDisplay::ShowFocusBoard(const char* countdown_text, bool is_break, int progress_permille) {
@@ -2025,29 +2039,40 @@ void LcdDisplay::ShowFocusBoard(const char* countdown_text, bool is_break, int p
         return;
     }
     DisplayLockGuard lock(this);
-    board_mode_.store(is_break ? BoardMode::kBreak : BoardMode::kFocus);
+    BoardMode target = is_break ? BoardMode::kBreak : BoardMode::kFocus;
+    BoardMode prev = board_mode_.exchange(target);
     EnsureClockBoardGifLocked();
 
-    lv_color_t big_col = is_break ? lv_color_hex(0x10B981) : lv_color_hex(0xE11D48);
-    lv_color_t sub_col = is_break ? lv_color_hex(0x059669) : lv_color_hex(0xFF2E93);
-    lv_color_t track_col = is_break ? lv_color_hex(0xD1FAE5) : lv_color_hex(0xFBCFE8);
+    const char* new_time = countdown_text ? countdown_text : "00:00";
+    if (prev != target) {
+        lv_color_t big_col = is_break ? lv_color_hex(0x10B981) : lv_color_hex(0xE11D48);
+        lv_color_t sub_col = is_break ? lv_color_hex(0x059669) : lv_color_hex(0xFF2E93);
+        lv_color_t track_col = is_break ? lv_color_hex(0xD1FAE5) : lv_color_hex(0xFBCFE8);
 
-    lv_obj_remove_flag(board_big_label_, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_set_style_text_color(board_big_label_, big_col, 0);
-    lv_label_set_text(board_big_label_, countdown_text ? countdown_text : "00:00");
+        lv_obj_remove_flag(board_big_label_, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_style_text_color(board_big_label_, big_col, 0);
 
-    lv_obj_remove_flag(board_sub_label_, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_set_style_text_color(board_sub_label_, sub_col, 0);
-    lv_label_set_text(board_sub_label_, is_break ? "BREAK" : "FOCUS");
+        lv_obj_remove_flag(board_sub_label_, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_style_text_color(board_sub_label_, sub_col, 0);
+        lv_label_set_text(board_sub_label_, is_break ? "BREAK" : "FOCUS");
 
-    lv_obj_remove_flag(board_bar_track_, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_set_style_bg_color(board_bar_track_, track_col, 0);
-    lv_obj_set_style_bg_color(board_bar_fill_, big_col, 0);
+        lv_obj_remove_flag(board_bar_track_, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_style_bg_color(board_bar_track_, track_col, 0);
+        lv_obj_set_style_bg_color(board_bar_fill_, big_col, 0);
+
+        lv_obj_add_flag(board_note_title_label_, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(board_note_body_label_, LV_OBJ_FLAG_HIDDEN);
+    }
+
+    const char* cur_time = lv_label_get_text(board_big_label_);
+    if (!cur_time || strcmp(cur_time, new_time) != 0) {
+        lv_label_set_text(board_big_label_, new_time);
+    }
     int clamped = std::clamp(progress_permille, 0, 1000);
-    lv_obj_set_width(board_bar_fill_, (clamped * 104) / 1000);
-
-    lv_obj_add_flag(board_note_title_label_, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_add_flag(board_note_body_label_, LV_OBJ_FLAG_HIDDEN);
+    int32_t new_w = (clamped * 104) / 1000;
+    if (new_w != lv_obj_get_width(board_bar_fill_)) {
+        lv_obj_set_width(board_bar_fill_, new_w);
+    }
 }
 
 void LcdDisplay::ShowNoteBoard(const char* header_text, const char* body_text) {
@@ -2069,11 +2094,11 @@ void LcdDisplay::ShowNoteBoard(const char* header_text, const char* body_text) {
     lv_label_set_text(board_note_body_label_, body_text ? body_text : "");
 }
 
-void LcdDisplay::HideBoard() {
-    if (board_mode_.load() == BoardMode::kNone) {
+void LcdDisplay::HideBoard(bool restore_neutral) {
+    DisplayLockGuard lock(this);
+    if (board_mode_.load() == BoardMode::kNone && !restore_neutral) {
         return;
     }
-    DisplayLockGuard lock(this);
     board_mode_.store(BoardMode::kNone);
     if (board_overlay_ != nullptr) {
         lv_obj_add_flag(board_overlay_, LV_OBJ_FLAG_HIDDEN);
@@ -2081,6 +2106,13 @@ void LcdDisplay::HideBoard() {
     if (clock_label_ != nullptr) {
         lv_obj_remove_flag(clock_label_, LV_OBJ_FLAG_HIDDEN);
         last_displayed_clock_min_ = -1;
+    }
+    if (restore_neutral && emoji_image_ != nullptr) {
+        const uint32_t seq = ++emotion_seq_;
+        current_emotion_ = "neutral";
+        target_emotion_ = "neutral";
+        emotion_phase_ = EmotionPhase::kLoop;
+        PlayGifAssetLocked("neutral", false, seq);
     }
 }
 

@@ -113,7 +113,7 @@ public:
     void ShowClockBoard(const char* time_text, const char* date_text);
     void ShowFocusBoard(const char* countdown_text, bool is_break, int progress_permille);
     void ShowNoteBoard(const char* header_text, const char* body_text);
-    void HideBoard();
+    void HideBoard(bool restore_neutral = false);
     bool IsBoardVisible() const { return board_mode_.load() != BoardMode::kNone; }
 };
 

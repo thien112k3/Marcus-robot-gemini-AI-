@@ -582,6 +582,12 @@ class DeviceSession:
         logger.info("[%s] Initializing MCP with vision_url=%s", self.session_id, vision_url)
         try:
             await self.mcp.initialize_and_discover(vision_url=vision_url, vision_token=self.session_id)
+            if any(t.mcp_name == "self.focus.status" for t in self.mcp.tools):
+                try:
+                    st_out = await self.mcp.call_tool("self.focus.status", {}, timeout=5.0)
+                    await self.sync_board_from_output(st_out)
+                except Exception as exc:
+                    logger.debug("[%s] Initial board status sync skipped: %s", self.session_id, exc)
         except Exception as exc:
             logger.warning("[%s] MCP discovery skipped/failed: %s", self.session_id, exc)
 
@@ -1098,9 +1104,12 @@ async def set_clock_mode_api(request: Request) -> JSONResponse:
     enabled = bool((body or {}).get("enabled", True))
     session = get_target_session()
     if session is None:
-        return JSONResponse({"ok": False, "error": "Chưa có ESP32 kết nối"}, status_code=400)
+        return JSONResponse(
+            {"ok": False, "error": "ESP32 đang ở chế độ chờ — bấm nút BOOT hoặc gọi 'Hi, ESP' trước khi bấm nút."},
+            status_code=400,
+        )
     try:
-        output = await session.mcp.call_tool("self.screen.set_clock_mode", {"enabled": enabled})
+        output = await session.mcp.call_tool("self.screen.set_clock_mode", {"enabled": enabled}, timeout=5.0)
         await session.sync_board_from_output(output)
         return JSONResponse({"ok": True, "clock_mode": session.clock_mode, "result": output})
     except Exception as exc:
@@ -1115,15 +1124,19 @@ async def set_note_api(request: Request) -> JSONResponse:
     duration_minutes = int((body or {}).get("duration_minutes") or 0)
     session = get_target_session()
     if session is None:
-        return JSONResponse({"ok": False, "error": "Chưa có ESP32 kết nối"}, status_code=400)
+        return JSONResponse(
+            {"ok": False, "error": "ESP32 đang ở chế độ chờ — bấm nút BOOT hoặc gọi 'Hi, ESP' trước khi bấm nút."},
+            status_code=400,
+        )
     try:
         if text:
             output = await session.mcp.call_tool(
                 "self.screen.set_note",
                 {"text": text, "remind_at": remind_at, "duration_minutes": duration_minutes},
+                timeout=5.0,
             )
         else:
-            output = await session.mcp.call_tool("self.screen.clear_note", {})
+            output = await session.mcp.call_tool("self.screen.clear_note", {}, timeout=5.0)
         await session.sync_board_from_output(output)
         return JSONResponse(
             {"ok": True, "note_text": session.note_text, "note_remind_at": session.note_remind_at, "result": output}
@@ -1140,14 +1153,18 @@ async def set_focus_api(request: Request) -> JSONResponse:
     break_minutes = max(0, min(60, int((body or {}).get("break_minutes") or 5)))
     session = get_target_session()
     if session is None:
-        return JSONResponse({"ok": False, "error": "Chưa có ESP32 kết nối"}, status_code=400)
+        return JSONResponse(
+            {"ok": False, "error": "ESP32 đang ở chế độ chờ — bấm nút BOOT hoặc gọi 'Hi, ESP' trước khi bấm nút."},
+            status_code=400,
+        )
     try:
         if action == "stop":
-            output = await session.mcp.call_tool("self.focus.stop", {})
+            output = await session.mcp.call_tool("self.focus.stop", {}, timeout=5.0)
         else:
             output = await session.mcp.call_tool(
                 "self.focus.start",
                 {"work_minutes": work_minutes, "break_minutes": break_minutes, "check_interval_minutes": 5},
+                timeout=5.0,
             )
         await session.sync_board_from_output(output)
         return JSONResponse({"ok": True, "focus_active": session.focus_active, "result": output})

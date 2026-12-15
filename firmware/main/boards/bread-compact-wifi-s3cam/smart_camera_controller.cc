@@ -354,8 +354,7 @@ void SmartCameraController::RefreshBoardDisplay() {
     }
 
     if (display_->IsBoardVisible()) {
-        display_->HideBoard();
-        display_->SetEmotion("neutral");
+        display_->HideBoard(true);
     }
 }
 
@@ -366,6 +365,7 @@ void SmartCameraController::StartFocus(int work_minutes, int break_minutes, int 
 
     {
         std::lock_guard<std::mutex> lock(board_mutex_);
+        clock_mode_ = false;
         focus_interval_sec_ = check_interval_minutes * 60;
         focus_total_sec_ = work_minutes * 60;
         focus_remaining_sec_ = focus_total_sec_;
@@ -396,12 +396,7 @@ void SmartCameraController::StopFocus() {
         return;
     }
 
-    Application::GetInstance().Schedule([this]() {
-        RefreshBoardDisplay();
-        if (display_ != nullptr && !viewfinder_active_.load()) {
-            display_->ShowNotification("Đã tắt chế độ Focus", 2000);
-        }
-    });
+    Application::GetInstance().Schedule([this]() { RefreshBoardDisplay(); });
     ESP_LOGI(TAG, "Focus stopped");
 }
 
@@ -410,6 +405,14 @@ void SmartCameraController::SetClockMode(bool enabled) {
         std::lock_guard<std::mutex> lock(board_mutex_);
         clock_mode_ = enabled;
         clock_colon_on_ = true;
+        if (enabled && (focus_active_.load() || focus_phase_ != FocusPhase::kIdle)) {
+            focus_active_ = false;
+            focus_phase_ = FocusPhase::kIdle;
+            focus_total_sec_ = 0;
+            focus_remaining_sec_ = 0;
+            break_wait_sec_ = 0;
+            focus_next_check_sec_ = 0;
+        }
     }
     Application::GetInstance().Schedule([this]() { RefreshBoardDisplay(); });
     ESP_LOGI(TAG, "Clock mode set to %s", enabled ? "ON" : "OFF");
