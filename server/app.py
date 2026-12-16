@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from array import array
 import contextlib
+import ctypes
 import json
 import logging
 import os
@@ -44,8 +45,14 @@ config_store = ConfigStore()
 app = FastAPI(title="Marcus-Robot Gemini Live Server", version="1.0.0")
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
-PCM_FRAME_BYTES_24K_60MS = 2880  # 24000 Hz * 2 bytes * 0.060 s
+PCM_FRAME_DURATION_MS = 25
+PCM_FRAME_DURATION_SEC = 0.025
+PCM_FRAME_BYTES_24K = 1200  # 24000 Hz * 2 bytes * 0.025 s (1204B WS frame < 1440 TCP MSS)
 _CTRL_TOKEN_RE = re.compile(r"<ctrl\d+>")
+
+if os.name == "nt":
+    with contextlib.suppress(Exception):
+        ctypes.windll.winmm.timeBeginPeriod(1)
 _THINKING_MCP_TOOLS: frozenset[str] = frozenset(
     {
         "self__camera__take_photo",
@@ -343,9 +350,9 @@ class DeviceSession:
         pcm = _apply_pcm16_gain(pcm, gain)
         gen = self.turn_generation
         self._pcm_remainder.extend(pcm)
-        while len(self._pcm_remainder) >= PCM_FRAME_BYTES_24K_60MS:
-            frame = bytes(self._pcm_remainder[:PCM_FRAME_BYTES_24K_60MS])
-            del self._pcm_remainder[:PCM_FRAME_BYTES_24K_60MS]
+        while len(self._pcm_remainder) >= PCM_FRAME_BYTES_24K:
+            frame = bytes(self._pcm_remainder[:PCM_FRAME_BYTES_24K])
+            del self._pcm_remainder[:PCM_FRAME_BYTES_24K]
             await self._enqueue_pacer((gen, "frame", frame))
 
     async def _enqueue_pacer(self, item: tuple[int, str, bytes]) -> None:
@@ -359,7 +366,7 @@ class DeviceSession:
         self.touch()
         gen = self.turn_generation
         if self._pcm_remainder:
-            pad_len = PCM_FRAME_BYTES_24K_60MS - len(self._pcm_remainder)
+            pad_len = PCM_FRAME_BYTES_24K - len(self._pcm_remainder)
             frame = bytes(self._pcm_remainder) + (b"\x00" * pad_len)
             self._pcm_remainder.clear()
             await self._enqueue_pacer((gen, "frame", frame))
@@ -688,8 +695,11 @@ class DeviceSession:
             )
 
     async def _audio_pacer_loop(self) -> None:
-        burst_remaining = 0
-        next_send = 0.0
+        target_lead_sec = 0.48
+        refill_floor_sec = 0.42
+        refill_interval_sec = 0.012
+        turn_play_start = 0.0
+        sent_audio_sec = 0.0
         try:
             while not self._closed:
                 gen, kind, payload = await self.pcm_queue.get()
@@ -700,7 +710,6 @@ class DeviceSession:
                     if not self.speaking:
                         self._cancel_emotion_reset()
                         self.speaking = True
-                        burst_remaining = 4  # 1 lead-in silence + 4 frames (~300ms) pre-fill for DMA stability
                         await self.send_json(
                             {"session_id": self.session_id, "type": "tts", "state": "start"}
                         )
@@ -714,35 +723,43 @@ class DeviceSession:
                                     await self._send_emotion(hint_emo, hold=False)
                                 elif self._last_sent_emotion != "neutral":
                                     await self._send_emotion("neutral", hold=False)
-                        # Give ESP32 main task 100ms to wake I2S TX and update emotion before PCM arrives
-                        await asyncio.sleep(0.10)
+                        # Give ESP32 main task 60ms to wake I2S TX and update emotion before PCM arrives
+                        await asyncio.sleep(0.06)
                         if gen != self.turn_generation or self._closed:
                             continue
-                        # Send 1 silent 60ms lead-in frame so MAX98357A wakes before the first syllable
-                        await self.send_binary(b"\x00" * PCM_FRAME_BYTES_24K_60MS)
-                        await asyncio.sleep(0.008)
+                        # Send 2 silent 25ms lead-in frames so MAX98357A wakes cleanly before speech
+                        silence_frame = b"\x00" * PCM_FRAME_BYTES_24K
+                        for _ in range(2):
+                            await self.send_binary(silence_frame)
+                            await asyncio.sleep(refill_interval_sec)
+                            if gen != self.turn_generation or self._closed:
+                                break
                         if gen != self.turn_generation or self._closed:
                             continue
-                        next_send = time.perf_counter()
+                        turn_play_start = time.perf_counter()
+                        sent_audio_sec = 0.0
+
+                    now = time.perf_counter()
+                    lead_sec = sent_audio_sec - (now - turn_play_start)
+                    if lead_sec < -0.05:
+                        turn_play_start = now - sent_audio_sec
 
                     await self.send_binary(payload)
+                    sent_audio_sec += PCM_FRAME_DURATION_SEC
                     now = time.perf_counter()
-                    if burst_remaining > 0:
-                        burst_remaining -= 1
-                        await asyncio.sleep(0.008)
-                        next_send = time.perf_counter()
+                    lead_sec = sent_audio_sec - (now - turn_play_start)
+                    if lead_sec < refill_floor_sec:
+                        await asyncio.sleep(refill_interval_sec)
                     else:
-                        next_send += 0.060
-                        delay = next_send - now
-                        if delay < -0.12:
-                            next_send = now
-                            await asyncio.sleep(0.004)
-                        elif delay > 0.002:
-                            await asyncio.sleep(delay)
+                        sleep_sec = (turn_play_start + sent_audio_sec - target_lead_sec) - now
+                        if sleep_sec > 0.002:
+                            await asyncio.sleep(sleep_sec)
 
                 elif kind == "end":
                     if self.speaking and gen == self.turn_generation:
-                        await asyncio.sleep(0.45)
+                        remaining_lead = max(0.0, sent_audio_sec - (time.perf_counter() - turn_play_start))
+                        drain_wait = max(0.35, min(0.85, remaining_lead + 0.18))
+                        await asyncio.sleep(drain_wait)
                         if gen == self.turn_generation:
                             self.speaking = False
                             await self.send_json(
@@ -894,7 +911,7 @@ async def device_ws(ws: WebSocket) -> None:
                 "format": "pcm" if client_format == "pcm" else "opus",
                 "sample_rate": 24000,
                 "channels": 1,
-                "frame_duration": 60 if client_format == "pcm" else 20,
+                "frame_duration": PCM_FRAME_DURATION_MS if client_format == "pcm" else 20,
             },
         }
     )

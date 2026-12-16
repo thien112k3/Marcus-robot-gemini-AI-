@@ -181,6 +181,7 @@ void AudioService::Stop() {
         std::lock_guard<std::mutex> lock(audio_queue_mutex_);
         ++playback_generation_;
         playback_primed_ = false;
+        playback_queued_samples_ = 0;
         audio_encode_queue_.clear();
         audio_decode_queue_.clear();
         audio_playback_queue_.clear();
@@ -325,16 +326,37 @@ void AudioService::AudioInputTask() {
 }
 
 void AudioService::AudioOutputTask() {
+    auto last_underrun_log_time = std::chrono::steady_clock::time_point{};
     while (true) {
         std::unique_lock<std::mutex> lock(audio_queue_mutex_);
+        bool waited_underrun = false;
+        std::chrono::steady_clock::time_point underrun_start{};
+        if (audio_playback_queue_.empty() && playback_primed_ && raw_pcm_tx_.load()) {
+            waited_underrun = true;
+            underrun_start = std::chrono::steady_clock::now();
+        }
         audio_queue_cv_.wait(
             lock, [this]() { return !audio_playback_queue_.empty() || service_stopped_.load(); });
         if (service_stopped_.load()) {
             break;
         }
+        int64_t log_underrun_ms = -1;
+        if (waited_underrun && playback_primed_ && raw_pcm_tx_.load()) {
+            auto now = std::chrono::steady_clock::now();
+            auto gap_ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(now - underrun_start)
+                    .count();
+            if (gap_ms >= 5 && gap_ms < 450 &&
+                (last_underrun_log_time.time_since_epoch().count() == 0 ||
+                 std::chrono::duration_cast<std::chrono::milliseconds>(now - last_underrun_log_time)
+                         .count() >= 500)) {
+                last_underrun_log_time = now;
+                log_underrun_ms = gap_ms;
+            }
+        }
         if (!playback_primed_ && raw_pcm_tx_.load()) {
-            audio_queue_cv_.wait_for(lock, std::chrono::milliseconds(140), [this]() {
-                return service_stopped_.load() || audio_playback_queue_.size() >= 3;
+            audio_queue_cv_.wait_for(lock, std::chrono::milliseconds(240), [this]() {
+                return service_stopped_.load() || playback_queued_samples_ >= 4800;
             });
             if (service_stopped_.load()) {
                 break;
@@ -346,10 +368,16 @@ void AudioService::AudioOutputTask() {
         }
 
         auto task = std::move(audio_playback_queue_.front());
+        playback_queued_samples_ =
+            (playback_queued_samples_ >= task.pcm.size()) ? (playback_queued_samples_ - task.pcm.size()) : 0;
         audio_playback_queue_.pop_front();
         output_in_flight_ = true;
         audio_queue_cv_.notify_all();
         lock.unlock();
+
+        if (log_underrun_ms >= 0) {
+            ESP_LOGW(TAG, "PCM playback underrun (%lld ms)", (long long)log_underrun_ms);
+        }
 
         if (!codec_->output_enabled()) {
             esp_timer_stop(audio_power_timer_);
@@ -483,7 +511,10 @@ void AudioService::OpusCodecTask() {
 
             lock.lock();
             if (decoded && generation == playback_generation_ && !service_stopped_.load()) {
-                audio_playback_queue_.push_back(std::move(task));
+                size_t added_samples = task.pcm.size();
+                if (audio_playback_queue_.push_back(std::move(task))) {
+                    playback_queued_samples_ += added_samples;
+                }
             }
             decode_in_flight_ = false;
             debug_statistics_.decode_count++;
@@ -855,6 +886,7 @@ void AudioService::ResetDecoder() {
         std::lock_guard<std::mutex> lock(audio_queue_mutex_);
         ++playback_generation_;
         playback_primed_ = false;
+        playback_queued_samples_ = 0;
         std::unique_lock<std::mutex> decoder_lock(decoder_mutex_);
         if (opus_decoder_ != nullptr) {
             esp_opus_dec_reset(opus_decoder_);
