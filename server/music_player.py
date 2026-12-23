@@ -32,7 +32,8 @@ PLAY_MUSIC_TOOL_DECL: dict[str, Any] = {
     "description": (
         "Play music on the robot speaker from local files in server/music/ or from YouTube. "
         "Use when the user asks to play a song, music, lofi, or background audio "
-        "(e.g. 'mo bai ...', 'phat nhac lofi', 'bat nhac trong may')."
+        "(e.g. 'mo bai ...', 'phat nhac lofi', 'bat nhac trong may'). "
+        "When this tool succeeds, audio streams automatically to the speaker — do NOT speak over it."
     ),
     "parameters": {
         "type": "OBJECT",
@@ -145,19 +146,58 @@ def _extract_youtube_sync(query: str) -> dict[str, Any]:
 
     q = query.strip()
     is_url = q.startswith("http://") or q.startswith("https://")
-    target = q if is_url else f"ytsearch1:{q}"
+    target_url = q
+
+    if not is_url:
+        search_opts: dict[str, Any] = {
+            "quiet": True,
+            "no_warnings": True,
+            "extract_flat": True,
+            "noplaylist": True,
+            "playlistend": 5,
+            "socket_timeout": 10,
+        }
+        with yt_dlp.YoutubeDL(search_opts) as ydl:
+            res = ydl.extract_info(f"ytsearch5:{q}", download=False)
+        entries = (res or {}).get("entries") or []
+        picked_url: str | None = None
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            u = str(entry.get("url") or "")
+            vid = str(entry.get("id") or "")
+            ie = str(entry.get("ie_key") or "")
+            if (
+                "/channel/" in u
+                or "/@" in u
+                or "/c/" in u
+                or "/user/" in u
+                or entry.get("_type") == "playlist"
+            ):
+                continue
+            if len(vid) == 11 and (ie == "Youtube" or "watch?v=" in u or not u.startswith("http")):
+                picked_url = f"https://www.youtube.com/watch?v={vid}"
+                break
+            if "watch?v=" in u:
+                picked_url = u
+                break
+        if not picked_url:
+            return {
+                "ok": False,
+                "error": f"Không tìm thấy video nhạc phù hợp cho '{q}' trên YouTube.",
+            }
+        target_url = picked_url
 
     ydl_opts: dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
-        "format": "bestaudio/best",
-        "default_search": "ytsearch1",
-        "extract_flat": False,
-        "socket_timeout": 15,
+        "playlist_items": "1",
+        "format": "bestaudio[ext=m4a]/bestaudio/best",
+        "socket_timeout": 12,
     }
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(target, download=False)
+        info = ydl.extract_info(target_url, download=False)
         if not info:
             return {"ok": False, "error": "Không tìm thấy kết quả trên YouTube."}
         if "entries" in info:
@@ -181,7 +221,7 @@ def _extract_youtube_sync(query: str) -> dict[str, Any]:
             "ok": True,
             "source": "youtube",
             "title": str(info.get("title") or q),
-            "webpage_url": str(info.get("webpage_url") or q),
+            "webpage_url": str(info.get("webpage_url") or target_url),
             "stream_url": str(stream_url),
             "http_headers": headers,
             "duration": int(info.get("duration") or 0),
@@ -189,14 +229,28 @@ def _extract_youtube_sync(query: str) -> dict[str, Any]:
 
 
 async def resolve_track(query: str, source: str = "auto") -> dict[str, Any]:
+    import time
+
     q = (query or "").strip()
     src = (source or "auto").strip().lower()
     if src not in ("auto", "local", "youtube"):
         src = "auto"
 
+    t0 = time.perf_counter()
     if q.startswith("http://") or q.startswith("https://"):
         try:
-            return await asyncio.to_thread(_extract_youtube_sync, q)
+            res = await asyncio.wait_for(asyncio.to_thread(_extract_youtube_sync, q), timeout=18.0)
+            if res.get("ok"):
+                logger.info(
+                    "Resolved %s track in %.2fs: %s",
+                    res.get("source"),
+                    time.perf_counter() - t0,
+                    res.get("title"),
+                )
+            return res
+        except asyncio.TimeoutError:
+            logger.warning("YouTube URL resolve timed out for %s", q)
+            return {"ok": False, "error": "Tìm nhạc YouTube quá thời gian (18s). Thử lại hoặc chọn bài cụ thể hơn."}
         except Exception as exc:
             logger.warning("YouTube URL resolve failed for %s: %s", q, exc)
             return {"ok": False, "error": f"Lỗi YouTube: {exc}"}
@@ -204,6 +258,7 @@ async def resolve_track(query: str, source: str = "auto") -> dict[str, Any]:
     if src in ("auto", "local"):
         local_path = find_local_track(q)
         if local_path is not None:
+            logger.info("Resolved local track in %.2fs: %s", time.perf_counter() - t0, local_path.name)
             return {
                 "ok": True,
                 "source": "local",
@@ -223,7 +278,20 @@ async def resolve_track(query: str, source: str = "auto") -> dict[str, Any]:
         return {"ok": False, "error": "Chưa nhập tên bài hát hoặc đường link."}
 
     try:
-        return await asyncio.to_thread(_extract_youtube_sync, q)
+        res = await asyncio.wait_for(asyncio.to_thread(_extract_youtube_sync, q), timeout=18.0)
+        if res.get("ok"):
+            logger.info(
+                "Resolved %s track in %.2fs: %s",
+                res.get("source"),
+                time.perf_counter() - t0,
+                res.get("title"),
+            )
+        else:
+            logger.warning("YouTube search returned error for '%s': %s", q, res.get("error"))
+        return res
+    except asyncio.TimeoutError:
+        logger.warning("YouTube search timed out for '%s'", q)
+        return {"ok": False, "error": "Tìm nhạc YouTube quá thời gian (18s). Thử ghi rõ tên bài hát hơn."}
     except Exception as exc:
         logger.warning("YouTube search resolve failed for '%s': %s", q, exc)
         return {"ok": False, "error": f"Lỗi tìm nhạc YouTube: {exc}"}
@@ -306,6 +374,7 @@ class MusicStreamController:
         http_headers: dict[str, Any] = track.get("http_headers") or {}
         is_http = stream_url.startswith("http://") or stream_url.startswith("https://")
         ended_normally = False
+        frames_sent = 0
         proc: asyncio.subprocess.Process | None = None
 
         try:
@@ -344,6 +413,7 @@ class MusicStreamController:
                 await self._terminate_proc(proc)
                 return
             self._proc = proc
+            logger.info("Music ffmpeg started: %s (%s)", track.get("title"), track.get("source"))
             assert proc.stdout is not None
 
             remainder = bytearray()
@@ -360,6 +430,7 @@ class MusicStreamController:
                     gain = max(0.05, min(1.2, float(get_gain())))
                     scaled = gain_provider(raw_frame, gain)
                     keep_going = await on_frame(scaled)
+                    frames_sent += 1
                     if not keep_going:
                         return
 
@@ -369,13 +440,20 @@ class MusicStreamController:
                 gain = max(0.05, min(1.2, float(get_gain())))
                 scaled = gain_provider(raw_frame, gain)
                 await on_frame(scaled)
+                frames_sent += 1
 
             if proc.returncode is None:
                 await proc.wait()
-            if not ended_normally and proc.stderr is not None:
+            if (not ended_normally or frames_sent == 0) and proc.stderr is not None:
                 err_txt = (await proc.stderr.read()).decode("utf-8", errors="ignore").strip()
                 if err_txt:
                     logger.warning("ffmpeg stderr: %s", err_txt[:300])
+            logger.info(
+                "Music ffmpeg finished: %s (frames=%d, normal=%s)",
+                track.get("title"),
+                frames_sent,
+                ended_normally,
+            )
         except asyncio.CancelledError:
             raise
         except Exception as exc:

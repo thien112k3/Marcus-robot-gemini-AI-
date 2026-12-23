@@ -182,6 +182,7 @@ class DeviceSession:
         self.last_activity = time.monotonic()
 
         self._ws_send_lock = asyncio.Lock()
+        self._board_mcp_lock = asyncio.Lock()
         self._closed = False
         self.speaking = False
         self.turn_generation = 0
@@ -355,10 +356,17 @@ class DeviceSession:
         track = await resolve_track(query, source=source)
         if not track.get("ok"):
             return track
+        if self._closed:
+            return {"ok": False, "error": "ESP32 đã ngắt kết nối."}
 
+        was_speaking = self.speaking
         await self.music_player.stop()
         self.music_playing = False
         await self.handle_abort()
+        if was_speaking:
+            await asyncio.sleep(0.15)
+        if self._closed:
+            return {"ok": False, "error": "ESP32 đã ngắt kết nối."}
 
         self.music_playing = True
         self.music_title = str(track.get("title") or query)
@@ -727,12 +735,6 @@ class DeviceSession:
         logger.info("[%s] Initializing MCP with vision_url=%s", self.session_id, vision_url)
         try:
             await self.mcp.initialize_and_discover(vision_url=vision_url, vision_token=self.session_id)
-            if any(t.mcp_name == "self.focus.status" for t in self.mcp.tools):
-                try:
-                    st_out = await self.mcp.call_tool("self.focus.status", {}, timeout=5.0)
-                    await self.sync_board_from_output(st_out)
-                except Exception as exc:
-                    logger.debug("[%s] Initial board status sync skipped: %s", self.session_id, exc)
         except Exception as exc:
             logger.warning("[%s] MCP discovery skipped/failed: %s", self.session_id, exc)
 
@@ -772,6 +774,20 @@ class DeviceSession:
             self._pending_detect_texts.clear()
             for det_text in pending:
                 await self._dispatch_detect_to_gemini(det_text)
+        if any(t.mcp_name == "self.focus.status" for t in self.mcp.tools):
+            asyncio.create_task(self._sync_initial_board_status())
+
+    async def _sync_initial_board_status(self) -> None:
+        if self._closed:
+            return
+        try:
+            async with self._board_mcp_lock:
+                if self._closed:
+                    return
+                st_out = await self.mcp.call_tool("self.focus.status", {}, timeout=3.0)
+                await self.sync_board_from_output(st_out)
+        except Exception as exc:
+            logger.debug("[%s] Initial board status sync skipped: %s", self.session_id, exc or type(exc).__name__)
 
     @staticmethod
     def _parse_focus_break_minutes(det_text: str) -> int:
@@ -1341,11 +1357,20 @@ async def set_clock_mode_api(request: Request) -> JSONResponse:
             status_code=400,
         )
     try:
-        output = await session.mcp.call_tool("self.screen.set_clock_mode", {"enabled": enabled}, timeout=5.0)
+        async with session._board_mcp_lock:
+            output = await session.mcp.call_tool("self.screen.set_clock_mode", {"enabled": enabled}, timeout=8.0)
         await session.sync_board_from_output(output)
         return JSONResponse({"ok": True, "clock_mode": session.clock_mode, "result": output})
+    except asyncio.TimeoutError:
+        logger.warning("[%s] /api/clock-mode timeout after 8s", session.session_id)
+        return JSONResponse(
+            {"ok": False, "error": "ESP32 phản hồi chậm (timeout 8s) — thử bấm lại nhé."},
+            status_code=504,
+        )
     except Exception as exc:
-        return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+        err_msg = str(exc) or type(exc).__name__
+        logger.warning("[%s] /api/clock-mode failed: %s", session.session_id, err_msg)
+        return JSONResponse({"ok": False, "error": err_msg}, status_code=400)
 
 
 @app.post("/api/note")
@@ -1361,20 +1386,29 @@ async def set_note_api(request: Request) -> JSONResponse:
             status_code=400,
         )
     try:
-        if text:
-            output = await session.mcp.call_tool(
-                "self.screen.set_note",
-                {"text": text, "remind_at": remind_at, "duration_minutes": duration_minutes},
-                timeout=5.0,
-            )
-        else:
-            output = await session.mcp.call_tool("self.screen.clear_note", {}, timeout=5.0)
+        async with session._board_mcp_lock:
+            if text:
+                output = await session.mcp.call_tool(
+                    "self.screen.set_note",
+                    {"text": text, "remind_at": remind_at, "duration_minutes": duration_minutes},
+                    timeout=8.0,
+                )
+            else:
+                output = await session.mcp.call_tool("self.screen.clear_note", {}, timeout=8.0)
         await session.sync_board_from_output(output)
         return JSONResponse(
             {"ok": True, "note_text": session.note_text, "note_remind_at": session.note_remind_at, "result": output}
         )
+    except asyncio.TimeoutError:
+        logger.warning("[%s] /api/note timeout after 8s", session.session_id)
+        return JSONResponse(
+            {"ok": False, "error": "ESP32 phản hồi chậm (timeout 8s) — thử bấm lại nhé."},
+            status_code=504,
+        )
     except Exception as exc:
-        return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+        err_msg = str(exc) or type(exc).__name__
+        logger.warning("[%s] /api/note failed: %s", session.session_id, err_msg)
+        return JSONResponse({"ok": False, "error": err_msg}, status_code=400)
 
 
 @app.post("/api/focus")
@@ -1391,18 +1425,27 @@ async def set_focus_api(request: Request) -> JSONResponse:
             status_code=400,
         )
     try:
-        if action == "stop":
-            output = await session.mcp.call_tool("self.focus.stop", {}, timeout=5.0)
-        else:
-            output = await session.mcp.call_tool(
-                "self.focus.start",
-                {"work_minutes": work_minutes, "break_minutes": break_minutes, "check_interval_minutes": 5},
-                timeout=5.0,
-            )
+        async with session._board_mcp_lock:
+            if action == "stop":
+                output = await session.mcp.call_tool("self.focus.stop", {}, timeout=8.0)
+            else:
+                output = await session.mcp.call_tool(
+                    "self.focus.start",
+                    {"work_minutes": work_minutes, "break_minutes": break_minutes, "check_interval_minutes": 5},
+                    timeout=8.0,
+                )
         await session.sync_board_from_output(output)
         return JSONResponse({"ok": True, "focus_active": session.focus_active, "result": output})
+    except asyncio.TimeoutError:
+        logger.warning("[%s] /api/focus (%s) timeout after 8s", session.session_id, action)
+        return JSONResponse(
+            {"ok": False, "error": "ESP32 phản hồi chậm (timeout 8s) — thử bấm lại nhé."},
+            status_code=504,
+        )
     except Exception as exc:
-        return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+        err_msg = str(exc) or type(exc).__name__
+        logger.warning("[%s] /api/focus (%s) failed: %s", session.session_id, action, err_msg)
+        return JSONResponse({"ok": False, "error": err_msg}, status_code=400)
 
 
 @app.get("/api/music/list")

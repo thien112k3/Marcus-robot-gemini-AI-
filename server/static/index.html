@@ -482,7 +482,14 @@
           body: JSON.stringify({ enabled: !boardState.clock_mode }),
         });
         const data = await res.json();
-        if (!data.ok) addLog("err", data.error || "Lỗi bật/tắt đồng hồ");
+        if (!data.ok) {
+          addLog("err", data.error || "Lỗi bật/tắt đồng hồ");
+        } else {
+          syncBoardUI({
+            clock_mode: !!data.clock_mode,
+            focus_active: (data.result && typeof data.result.active === "boolean") ? data.result.active : boardState.focus_active,
+          });
+        }
       });
     }
 
@@ -499,7 +506,14 @@
           body: JSON.stringify({ action, work_minutes, break_minutes }),
         });
         const data = await res.json();
-        if (!data.ok) addLog("err", data.error || "Lỗi điều khiển Focus");
+        if (!data.ok) {
+          addLog("err", data.error || "Lỗi điều khiển Focus");
+        } else {
+          syncBoardUI({
+            focus_active: !!data.focus_active,
+            clock_mode: (data.result && typeof data.result.clock_mode === "boolean") ? data.result.clock_mode : boardState.clock_mode,
+          });
+        }
       });
     }
 
