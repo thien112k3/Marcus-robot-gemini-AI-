@@ -30,6 +30,15 @@ from emotion_engine import (
 )
 from gemini_live import GeminiLiveSession, analyze_image_rest, list_gemini_models
 from mcp_bridge import McpBridge
+from music_player import (
+    AUDIO_EXTS,
+    MUSIC_DIR,
+    PLAY_MUSIC_TOOL_DECL,
+    STOP_MUSIC_TOOL_DECL,
+    MusicStreamController,
+    list_local_tracks,
+    resolve_track,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -179,7 +188,7 @@ class DeviceSession:
         self.active_tool_calls = 0
         self.direct_photo_in_flight = False
 
-        self.pcm_queue: asyncio.Queue[tuple[int, str, bytes]] = asyncio.Queue(maxsize=4000)
+        self.pcm_queue: asyncio.Queue[tuple[int, str, bytes]] = asyncio.Queue(maxsize=8000)
         self._pcm_remainder = bytearray()
         self._output_subtitle_buf = ""
         self._input_subtitle_buf = ""
@@ -191,12 +200,17 @@ class DeviceSession:
         self._last_emotion_check_len = 0
         self._text_send_until = 0.0
         self._reconnecting_gemini = False
+        self._gemini_idle_closed = False
         self._pending_detect_texts: list[str] = []
         self._fast_emotion_reset = False
         self.clock_mode = False
         self.note_text = ""
         self.note_remind_at = ""
         self.focus_active = False
+        self.music_player = MusicStreamController()
+        self.music_playing = False
+        self.music_title = ""
+        self.music_source = ""
 
         self.mcp = McpBridge(self._send_mcp_payload)
         self.gemini: GeminiLiveSession | None = None
@@ -326,8 +340,111 @@ class DeviceSession:
                 }
             )
 
+    async def broadcast_music_state(self) -> None:
+        await ui_hub.broadcast(
+            {
+                "type": "music",
+                "playing": self.music_playing,
+                "title": self.music_title,
+                "source": self.music_source,
+                "session_id": self.session_id,
+            }
+        )
+
+    async def start_music(self, query: str, source: str = "auto") -> dict[str, Any]:
+        track = await resolve_track(query, source=source)
+        if not track.get("ok"):
+            return track
+
+        await self.music_player.stop()
+        self.music_playing = False
+        await self.handle_abort()
+
+        self.music_playing = True
+        self.music_title = str(track.get("title") or query)
+        self.music_source = str(track.get("source") or source)
+        self._turn_emotion_locked = True
+        self._fast_emotion_reset = True
+        self.touch()
+        if self._pinned_emotion is None:
+            await self._send_emotion("happy", force=True, hold=False)
+        await self.broadcast_music_state()
+        await ui_hub.broadcast(
+            {
+                "type": "tool",
+                "name": "play_music",
+                "args": {"title": self.music_title, "source": self.music_source},
+                "session_id": self.session_id,
+            }
+        )
+
+        gen = self.turn_generation
+
+        async def _on_music_frame(frame: bytes) -> bool:
+            while self.pcm_queue.qsize() > 120:
+                if gen != self.turn_generation or not self.music_playing or self._closed:
+                    return False
+                await asyncio.sleep(0.03)
+            if gen != self.turn_generation or not self.music_playing or self._closed:
+                return False
+            self.touch()
+            await self._enqueue_pacer((gen, "frame", frame))
+            return True
+
+        async def _on_music_finish(ended_normally: bool) -> None:
+            if self.music_playing and gen == self.turn_generation:
+                self.music_playing = False
+                self.music_title = ""
+                self.music_source = ""
+                await self._enqueue_pacer((gen, "end", b""))
+                await self.broadcast_music_state()
+                if self._gemini_idle_closed and not self._closed and not self._reconnecting_gemini:
+                    self._reconnecting_gemini = True
+                    self._reconnect_task = asyncio.create_task(
+                        self._reconnect_gemini_session("idle_during_music")
+                    )
+
+        await self.music_player.start(
+            track,
+            frame_bytes=PCM_FRAME_BYTES_24K,
+            on_frame=_on_music_frame,
+            on_finish=_on_music_finish,
+            gain_provider=_apply_pcm16_gain,
+            get_gain=lambda: float(config_store.get().get("audio_gain", 0.75)),
+        )
+        return {
+            "ok": True,
+            "playing": True,
+            "title": self.music_title,
+            "source": self.music_source,
+            "duration": int(track.get("duration") or 0),
+        }
+
+    async def stop_music(self, send_stop: bool = True) -> dict[str, Any]:
+        was_playing = self.music_playing
+        await self.music_player.stop()
+        self.music_playing = False
+        self.music_title = ""
+        self.music_source = ""
+        if send_stop:
+            await self.handle_abort()
+        if was_playing:
+            await self.broadcast_music_state()
+        if self._gemini_idle_closed and not self._closed and not self._reconnecting_gemini:
+            self._reconnecting_gemini = True
+            self._reconnect_task = asyncio.create_task(
+                self._reconnect_gemini_session("idle_after_music_stop")
+            )
+        return {"ok": True, "playing": False, "stopped": was_playing}
+
     async def handle_abort(self) -> None:
         self._cancel_emotion_reset()
+        if self.music_playing:
+            await self.music_player.stop()
+            self.music_playing = False
+            self.music_title = ""
+            self.music_source = ""
+            await self.broadcast_music_state()
         self.turn_generation += 1
         self._pcm_remainder.clear()
         self._clear_pcm_queue()
@@ -344,7 +461,7 @@ class DeviceSession:
 
     async def _on_gemini_audio(self, pcm: bytes, rate: int) -> None:
         self.touch()
-        if not pcm:
+        if not pcm or self.music_playing:
             return
         gain = float(config_store.get().get("audio_gain", 0.75))
         pcm = _apply_pcm16_gain(pcm, gain)
@@ -473,9 +590,14 @@ class DeviceSession:
                 await self.gemini.close()
                 self.gemini = None
             cfg = config_store.get()
-            all_decls = [SET_ROBOT_EMOTION_TOOL_DECL] + self.mcp.gemini_function_declarations()
+            all_decls = [
+                SET_ROBOT_EMOTION_TOOL_DECL,
+                PLAY_MUSIC_TOOL_DECL,
+                STOP_MUSIC_TOOL_DECL,
+            ] + self.mcp.gemini_function_declarations()
             self.gemini = self._build_gemini_session(cfg, all_decls)
             await self.gemini.connect()
+            self._gemini_idle_closed = False
             logger.info("[%s] Gemini Live reconnected automatically after: %s", self.session_id, reason)
             if self._pinned_emotion:
                 await self._send_emotion(self._pinned_emotion, force=True, hold=True)
@@ -488,6 +610,13 @@ class DeviceSession:
             self._reconnecting_gemini = False
 
     async def _on_gemini_inactivity_close(self) -> None:
+        if self.speaking or self.music_playing or not self.pcm_queue.empty():
+            logger.info(
+                "[%s] Gemini closed due to inactivity while playback is active; waiting for drain",
+                self.session_id,
+            )
+            self._gemini_idle_closed = True
+            return
         logger.info("[%s] Gemini closed due to inactivity, returning robot to standby", self.session_id)
         with contextlib.suppress(Exception):
             await self.ws.close(code=1000, reason="Gemini idle timeout")
@@ -530,6 +659,13 @@ class DeviceSession:
                         }
                     else:
                         output = {"ok": False, "error": f"Unsupported emotion: {requested}"}
+                elif name == "play_music":
+                    args_dict = args if isinstance(args, dict) else {}
+                    query = str(args_dict.get("query") or "").strip()
+                    source = str(args_dict.get("source") or "auto").strip().lower()
+                    output = await self.start_music(query, source=source)
+                elif name == "stop_music":
+                    output = await self.stop_music(send_stop=True)
                 else:
                     if self._pinned_emotion is None and name in _THINKING_MCP_TOOLS:
                         await self._send_emotion("thinking", hold=False)
@@ -554,7 +690,7 @@ class DeviceSession:
                     "name": name,
                     "response": {"output": output},
                 }
-                if name == "set_robot_emotion":
+                if name == "set_robot_emotion" or (name == "play_music" and isinstance(output, dict) and output.get("ok")):
                     resp_item["scheduling"] = "SILENT"
                 responses.append(resp_item)
             if self.gemini and self.gemini.is_connected and responses:
@@ -613,9 +749,14 @@ class DeviceSession:
             )
             raise RuntimeError("Missing GEMINI_API_KEY")
 
-        all_decls = [SET_ROBOT_EMOTION_TOOL_DECL] + self.mcp.gemini_function_declarations()
+        all_decls = [
+            SET_ROBOT_EMOTION_TOOL_DECL,
+            PLAY_MUSIC_TOOL_DECL,
+            STOP_MUSIC_TOOL_DECL,
+        ] + self.mcp.gemini_function_declarations()
         self.gemini = self._build_gemini_session(cfg, all_decls)
         await self.gemini.connect()
+        self._gemini_idle_closed = False
         await ui_hub.broadcast(
             {
                 "type": "status",
@@ -771,6 +912,10 @@ class DeviceSession:
                                 self._schedule_emotion_reset(reset_delay)
                             else:
                                 self._fast_emotion_reset = False
+                            if self._gemini_idle_closed and not self.music_playing and not self._closed:
+                                logger.info("[%s] Playback drained after Gemini idle close, returning to standby", self.session_id)
+                                with contextlib.suppress(Exception):
+                                    await self.ws.close(code=1000, reason="Gemini idle timeout after playback")
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -781,7 +926,11 @@ class DeviceSession:
             while not self._closed:
                 await asyncio.sleep(5.0)
                 timeout_sec = config_store.get()["idle_timeout_sec"]
-                if not self.speaking and (time.monotonic() - self.last_activity) > timeout_sec:
+                if (
+                    not self.speaking
+                    and not self.music_playing
+                    and (time.monotonic() - self.last_activity) > timeout_sec
+                ):
                     logger.info("[%s] Idle timeout (%ds), closing channel", self.session_id, timeout_sec)
                     with contextlib.suppress(Exception):
                         await self.ws.close(code=1000, reason="Idle timeout")
@@ -805,6 +954,7 @@ class DeviceSession:
             return
         self._closed = True
         self._cancel_emotion_reset()
+        await self.music_player.stop()
         self.mcp.cancel_all()
         if self._reconnect_task is not None:
             self._reconnect_task.cancel()
@@ -1094,6 +1244,9 @@ async def get_status(request: Request) -> JSONResponse:
             "tools": [t.mcp_name for t in s.mcp.tools],
             "gemini_connected": bool(s.gemini and s.gemini.is_connected),
             "speaking": s.speaking,
+            "music_playing": s.music_playing,
+            "music_title": s.music_title,
+            "music_source": s.music_source,
             "clock_mode": s.clock_mode,
             "note_text": s.note_text,
             "note_remind_at": s.note_remind_at,
@@ -1107,6 +1260,7 @@ async def get_status(request: Request) -> JSONResponse:
             "ws_url": f"ws://{host}/ws",
             "vision_url": f"http://{host}/vision/explain",
             "connected_devices": sessions_info,
+            "local_music": list_local_tracks(),
             "latest_image_ts": latest_image.timestamp_ms,
             "latest_image_question": latest_image.question,
         }
@@ -1143,6 +1297,8 @@ async def chat_text(request: Request) -> JSONResponse:
 
     session = get_target_session()
     if session and session.gemini and session.gemini.is_connected:
+        if session.music_playing:
+            await session.stop_music(send_stop=True)
         session._last_user_text = text
         session._text_send_until = time.monotonic() + 1.0
         await ui_hub.broadcast({"type": "transcript", "role": "user", "text": text, "session_id": session.session_id})
@@ -1247,6 +1403,62 @@ async def set_focus_api(request: Request) -> JSONResponse:
         return JSONResponse({"ok": True, "focus_active": session.focus_active, "result": output})
     except Exception as exc:
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+
+@app.get("/api/music/list")
+async def music_list_api() -> JSONResponse:
+    return JSONResponse(
+        {
+            "ok": True,
+            "tracks": list_local_tracks(),
+            "music_dir": str(MUSIC_DIR),
+        }
+    )
+
+
+@app.post("/api/music/play")
+async def music_play_api(request: Request) -> JSONResponse:
+    body = await request.json()
+    query = str((body or {}).get("query") or "").strip()
+    source = str((body or {}).get("source") or "auto").strip().lower()
+    session = get_target_session()
+    if session is None:
+        return JSONResponse(
+            {"ok": False, "error": "ESP32 đang ở chế độ chờ — bấm nút BOOT hoặc gọi 'Hi, ESP' trước khi phát nhạc."},
+            status_code=400,
+        )
+    res = await session.start_music(query, source=source)
+    return JSONResponse(res, status_code=200 if res.get("ok") else 400)
+
+
+@app.post("/api/music/stop")
+async def music_stop_api() -> JSONResponse:
+    session = get_target_session()
+    if session is None:
+        return JSONResponse({"ok": True, "playing": False, "stopped": False})
+    res = await session.stop_music(send_stop=True)
+    return JSONResponse(res)
+
+
+@app.post("/api/music/upload")
+async def music_upload_api(file: UploadFile = File(...)) -> JSONResponse:
+    raw_name = Path(file.filename or "").name
+    if not raw_name or ".." in raw_name:
+        return JSONResponse({"ok": False, "error": "Tên file không hợp lệ."}, status_code=400)
+    clean_name = re.sub(r'[<>:"/\\|?*]+', "_", raw_name).strip()
+    ext = Path(clean_name).suffix.lower()
+    if ext not in AUDIO_EXTS:
+        return JSONResponse(
+            {"ok": False, "error": f"Định dạng không hỗ trợ ({ext}). Hỗ trợ: {', '.join(sorted(AUDIO_EXTS))}"},
+            status_code=400,
+        )
+    data = await file.read()
+    if not data:
+        return JSONResponse({"ok": False, "error": "File nhạc rỗng."}, status_code=400)
+    MUSIC_DIR.mkdir(parents=True, exist_ok=True)
+    target = MUSIC_DIR / clean_name
+    target.write_bytes(data)
+    return JSONResponse({"ok": True, "filename": clean_name, "tracks": list_local_tracks()})
 
 
 @app.websocket("/ws-ui")

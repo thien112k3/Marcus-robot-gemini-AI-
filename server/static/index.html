@@ -121,6 +121,25 @@
       border-radius: 10px;
     }
     .board-bar input { width: auto; flex: 1; min-width: 160px; padding: 7px 10px; }
+    .music-bar {
+      display: flex;
+      gap: 8px;
+      margin: 0 0 12px;
+      flex-wrap: wrap;
+      align-items: center;
+      padding: 10px 12px;
+      background: var(--panel2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+    }
+    .music-bar input[type="text"] { width: auto; flex: 1; min-width: 180px; padding: 7px 10px; }
+    .music-bar select { width: auto; min-width: 170px; max-width: 220px; padding: 7px 10px; }
+    .music-badge {
+      font-size: 12px;
+      color: var(--accent2);
+      flex: 1 0 100%;
+      margin-top: 2px;
+    }
     button:hover { opacity: 0.92; }
     .pill {
       display: inline-block;
@@ -283,6 +302,18 @@
           <button class="secondary" onclick="clearNote()">🗑 Xóa</button>
         </div>
 
+        <div class="music-bar">
+          <input id="musicQuery" type="text" placeholder="Tìm nhạc YouTube, dán link, hoặc chọn nhạc máy..." onkeydown="if(event.key==='Enter')playMusic()" />
+          <select id="musicLocalSelect" onchange="if(this.value)document.getElementById('musicQuery').value=''">
+            <option value="">🔎 Tự động (Máy → YouTube)</option>
+          </select>
+          <button id="btnMusicPlay" class="secondary" onclick="playMusic()">▶ Phát</button>
+          <button id="btnMusicStop" class="secondary" onclick="stopMusic()">⏹ Dừng nhạc</button>
+          <input id="musicFileInput" type="file" accept=".mp3,.wav,.m4a,.flac,.ogg,.opus,.aac,.webm" style="display:none" onchange="uploadMusicFile(this)" />
+          <button class="secondary" onclick="document.getElementById('musicFileInput').click()">📁 Thêm nhạc</button>
+          <div id="musicNowPlaying" class="music-badge">🎵 Chưa phát nhạc (hỗ trợ server/music/ &amp; YouTube)</div>
+        </div>
+
         <div class="chat-log" id="chatLog"></div>
 
         <div class="chat-input-bar">
@@ -345,11 +376,20 @@
         label.textContent = `ESP32 Online (${devs[0].tools.length} MCP tools)`;
         document.getElementById("devInfo").textContent = `${devs[0].device_id} • Gemini=${devs[0].gemini_connected ? "OK" : "Connecting"}`;
         syncBoardUI(devs[0]);
+        syncMusicUI({
+          playing: !!devs[0].music_playing,
+          title: devs[0].music_title || "",
+          source: devs[0].music_source || "",
+        });
       } else {
         dot.classList.remove("online");
         label.textContent = "Chưa có ESP32 kết nối";
         document.getElementById("devInfo").textContent = "Đang chờ ESP32 gọi /ota/ hoặc /ws";
         syncBoardUI({ clock_mode: false, focus_active: false, note_text: "", note_remind_at: "" });
+        syncMusicUI({ playing: false, title: "", source: "" });
+      }
+      if (Array.isArray(st.local_music)) {
+        renderMusicOptions(st.local_music);
       }
       if (st.latest_image_ts) {
         document.getElementById("latestImg").src = `/api/latest-image?t=${st.latest_image_ts}`;
@@ -492,6 +532,91 @@
       });
     }
 
+    let lastLocalMusicKey = "";
+    function renderMusicOptions(tracks) {
+      const sel = document.getElementById("musicLocalSelect");
+      const key = (tracks || []).map(t => `${t.filename}:${t.size_kb}`).join("|");
+      if (key === lastLocalMusicKey) return;
+      lastLocalMusicKey = key;
+      const cur = sel.value;
+      sel.innerHTML = `<option value="">🔎 Tự động (Máy → YouTube)</option>` +
+        (tracks || []).map(t => `<option value="${t.filename.replace(/"/g, "&quot;")}">💿 ${t.title} (${t.size_kb} KB)</option>`).join("");
+      if ([...sel.options].some(o => o.value === cur)) {
+        sel.value = cur;
+      }
+    }
+
+    function syncMusicUI(st) {
+      const badge = document.getElementById("musicNowPlaying");
+      const btnPlay = document.getElementById("btnMusicPlay");
+      if (st && st.playing) {
+        const srcLabel = st.source === "local" ? "Máy tính" : "YouTube";
+        badge.textContent = `🎵 Đang phát (${srcLabel}): ${st.title}`;
+        btnPlay.classList.add("active");
+      } else {
+        badge.textContent = "🎵 Chưa phát nhạc (hỗ trợ server/music/ & YouTube)";
+        btnPlay.classList.remove("active");
+      }
+    }
+
+    async function loadMusicList() {
+      const res = await fetch("/api/music/list");
+      if (!res.ok) return;
+      const data = await res.json();
+      if (data.ok) renderMusicOptions(data.tracks || []);
+    }
+
+    async function playMusic() {
+      const q = document.getElementById("musicQuery").value.trim();
+      const localFile = document.getElementById("musicLocalSelect").value;
+      const query = q || localFile;
+      const source = q ? "auto" : (localFile ? "local" : "auto");
+      if (!query) {
+        addLog("err", "Hãy nhập tên bài hát, dán link YouTube hoặc chọn 1 bài trong máy.");
+        return;
+      }
+      const badge = document.getElementById("musicNowPlaying");
+      badge.textContent = `⏳ Đang tải: ${query}...`;
+      const res = await fetch("/api/music/play", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ query, source }),
+      });
+      const data = await res.json();
+      if (!data.ok) {
+        addLog("err", data.error || "Không phát được nhạc");
+        syncMusicUI({ playing: false });
+      }
+    }
+
+    async function stopMusic() {
+      const res = await fetch("/api/music/stop", { method: "POST" });
+      const data = await res.json();
+      if (!data.ok) addLog("err", data.error || "Lỗi dừng nhạc");
+      syncMusicUI({ playing: false });
+    }
+
+    async function uploadMusicFile(input) {
+      const file = input.files && input.files[0];
+      if (!file) return;
+      const fd = new FormData();
+      fd.append("file", file);
+      const badge = document.getElementById("musicNowPlaying");
+      badge.textContent = `⏳ Đang tải lên: ${file.name}...`;
+      const res = await fetch("/api/music/upload", { method: "POST", body: fd });
+      const data = await res.json();
+      input.value = "";
+      if (data.ok) {
+        addLog("sys", `📁 Đã thêm nhạc: ${data.filename}`);
+        renderMusicOptions(data.tracks || []);
+        document.getElementById("musicLocalSelect").value = data.filename;
+        badge.textContent = `✅ Đã thêm: ${data.filename} — bấm ▶ Phát để nghe.`;
+      } else {
+        addLog("err", data.error || "Lỗi thêm file nhạc");
+        syncMusicUI({ playing: false });
+      }
+    }
+
     async function sendTestText() {
       const input = document.getElementById("testPrompt");
       const text = input.value.trim();
@@ -534,6 +659,8 @@
         addLog("sys", `📷 Camera (${ev.size} bytes): ${ev.question}`);
       } else if (ev.type === "board") {
         syncBoardUI(ev);
+      } else if (ev.type === "music") {
+        syncMusicUI(ev);
       } else if (ev.type === "status") {
         addLog("sys", ev.connected ? `✅ ESP32 kết nối (${ev.model}, ${ev.tools} tools)` : "🔌 ESP32 đã ngắt kết nối");
         loadStatus();
@@ -544,6 +671,7 @@
 
     loadConfig();
     loadStatus();
+    loadMusicList();
     connectUiWs();
     setInterval(loadStatus, 5000);
   </script>

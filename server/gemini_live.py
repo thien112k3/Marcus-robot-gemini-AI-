@@ -177,6 +177,7 @@ class GeminiLiveSession:
 
         generation_cfg: dict[str, Any] = {
             "responseModalities": self.response_modalities,
+            "maxOutputTokens": 4096,
         }
         if "2.5" in self.model:
             generation_cfg["thinkingConfig"] = {"thinkingBudget": 0}
