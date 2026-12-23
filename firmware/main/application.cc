@@ -262,7 +262,13 @@ void Application::Run() {
         }
 
         if (bits & MAIN_EVENT_SEND_AUDIO) {
-            while (auto packet = audio_service_.PopPacketFromSendQueue()) {
+            constexpr int kMaxAudioPacketsPerLoop = 4;
+            int sent = 0;
+            while (sent < kMaxAudioPacketsPerLoop) {
+                auto packet = audio_service_.PopPacketFromSendQueue();
+                if (!packet) {
+                    break;
+                }
                 if (protocol_ && !protocol_->SendAudio(std::move(packet))) {
                     // Drop the remaining packets. Leaving them in the queue would
                     // stall the Opus codec task (it waits for queue space), which in
@@ -270,8 +276,13 @@ void Application::Run() {
                     // MAIN_EVENT_SEND_AUDIO event would ever be triggered again.
                     while (audio_service_.PopPacketFromSendQueue())
                         ;
+                    sent = 0;
                     break;
                 }
+                sent++;
+            }
+            if (sent == kMaxAudioPacketsPerLoop) {
+                xEventGroupSetBits(event_group_, MAIN_EVENT_SEND_AUDIO);
             }
         }
 

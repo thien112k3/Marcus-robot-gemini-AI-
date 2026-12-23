@@ -192,6 +192,7 @@ class DeviceSession:
 
         self.pcm_queue: asyncio.Queue[tuple[int, str, bytes]] = asyncio.Queue(maxsize=8000)
         self._pcm_remainder = bytearray()
+        self._mic_in_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=40)
         self._output_subtitle_buf = ""
         self._input_subtitle_buf = ""
         self._last_user_text = ""
@@ -217,6 +218,7 @@ class DeviceSession:
         self.mcp = McpBridge(self._send_mcp_payload)
         self.gemini: GeminiLiveSession | None = None
         self._pacer_task: asyncio.Task[None] | None = None
+        self._mic_task: asyncio.Task[None] | None = None
         self._watchdog_task: asyncio.Task[None] | None = None
         self._reconnect_task: asyncio.Task[None] | None = None
         self._emotion_reset_task: asyncio.Task[None] | None = None
@@ -744,8 +746,59 @@ class DeviceSession:
             on_inactivity_close=self._on_gemini_inactivity_close,
         )
 
+    def enqueue_mic_pcm(self, pcm: bytes) -> None:
+        if self._closed or not pcm:
+            return
+        if self._mic_in_queue.full():
+            with contextlib.suppress(asyncio.QueueEmpty):
+                self._mic_in_queue.get_nowait()
+        with contextlib.suppress(asyncio.QueueFull):
+            self._mic_in_queue.put_nowait(pcm)
+
+    async def _mic_forward_loop(self) -> None:
+        buf = bytearray()
+        try:
+            while not self._closed:
+                try:
+                    chunk = await asyncio.wait_for(self._mic_in_queue.get(), timeout=0.04)
+                except asyncio.TimeoutError:
+                    chunk = b""
+
+                should_drop = (
+                    self.speaking
+                    or self.active_tool_calls > 0
+                    or time.monotonic() < self._text_send_until
+                    or not (self.gemini and self.gemini.is_connected)
+                )
+                if should_drop:
+                    buf.clear()
+                    continue
+
+                if chunk:
+                    buf.extend(chunk)
+
+                if len(buf) >= 1920 or (not chunk and len(buf) > 0):
+                    payload = bytes(buf)
+                    buf.clear()
+                    if (
+                        self.gemini
+                        and self.gemini.is_connected
+                        and not self.speaking
+                        and self.active_tool_calls == 0
+                        and time.monotonic() >= self._text_send_until
+                    ):
+                        try:
+                            await self.gemini.send_audio_pcm16(payload, sample_rate=16000)
+                        except Exception as exc:
+                            logger.debug("[%s] Mic forward skipped: %s", self.session_id, exc)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("[%s] Mic forward loop ended: %s", self.session_id, exc)
+
     async def start_services(self) -> None:
         self._pacer_task = asyncio.create_task(self._audio_pacer_loop())
+        self._mic_task = asyncio.create_task(self._mic_forward_loop())
         self._watchdog_task = asyncio.create_task(self._idle_watchdog_loop())
 
         vision_url = f"http://{self.host}/vision/explain"
@@ -1000,6 +1053,10 @@ class DeviceSession:
             self._pacer_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await self._pacer_task
+        if self._mic_task is not None and self._mic_task is not current_task:
+            self._mic_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self._mic_task
         if self._watchdog_task is not None and self._watchdog_task is not current_task:
             self._watchdog_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -1078,6 +1135,15 @@ async def device_ws(ws: WebSocket) -> None:
     if client_format != "pcm":
         logger.warning("Client requested unsupported format=%s (expected pcm)", client_format)
 
+    # Evict any stale active session from the same device_id
+    for old_id, old_sess in list(active_sessions.items()):
+        if old_sess.device_id == device_id:
+            active_sessions.pop(old_id, None)
+            logger.info("[%s] Evicting duplicate session [%s] for device %s", session_id, old_id, device_id)
+            asyncio.create_task(old_sess.close())
+            with contextlib.suppress(Exception):
+                await old_sess.ws.close(code=1000, reason="Replaced by newer session")
+
     session = DeviceSession(
         session_id=session_id,
         device_id=device_id,
@@ -1112,14 +1178,7 @@ async def device_ws(ws: WebSocket) -> None:
 
             if msg.get("bytes") is not None:
                 pcm_in = msg["bytes"]
-                if (
-                    session.gemini
-                    and session.gemini.is_connected
-                    and not session.speaking
-                    and session.active_tool_calls == 0
-                    and time.monotonic() >= session._text_send_until
-                ):
-                    await session.gemini.send_audio_pcm16(pcm_in, sample_rate=16000)
+                session.enqueue_mic_pcm(pcm_in)
                 continue
 
             text_data = msg.get("text")
