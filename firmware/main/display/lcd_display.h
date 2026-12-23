@@ -110,8 +110,9 @@ public:
     void StopLiveCameraView();
     bool IsLiveCameraViewActive() const { return live_cam_active_.load(); }
 
-    void ShowClockBoard(const char* time_text, const char* date_text);
-    void ShowFocusBoard(const char* countdown_text, bool is_break, int progress_permille);
+    void ShowClockBoard(const char* time_text, const char* date_text, bool non_blocking = false);
+    void ShowFocusBoard(const char* countdown_text, bool is_break, int progress_permille,
+                        bool non_blocking = false);
     void ShowNoteBoard(const char* header_text, const char* body_text);
     void HideBoard(bool restore_neutral = false);
     bool IsBoardVisible() const { return board_mode_.load() != BoardMode::kNone; }

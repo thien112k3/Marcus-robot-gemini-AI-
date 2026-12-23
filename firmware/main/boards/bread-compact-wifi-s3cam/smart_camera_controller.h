@@ -69,7 +69,8 @@ private:
     static void TickTimerCallback(void* arg);
     void ViewfinderLoop();
     void OnOneSecondTick();
-    void RefreshBoardDisplay();
+    void ScheduleBoardRefresh(bool periodic_tick = false);
+    void RefreshBoardDisplay(bool non_blocking = false);
     static bool ParseRemindTime(const std::string& raw, time_t now, time_t& out_epoch, std::string& out_label);
     static std::string FormatVietnameseDate(const struct tm* tm_now);
 
@@ -84,6 +85,8 @@ private:
     int auto_scan_countdown_sec_ = 0;
 
     mutable std::mutex board_mutex_;
+    std::atomic<bool> board_refresh_pending_{false};
+    std::atomic<bool> board_refresh_force_{false};
     std::atomic<bool> focus_active_{false};
     FocusPhase focus_phase_ = FocusPhase::kIdle;
     int focus_total_sec_ = 0;

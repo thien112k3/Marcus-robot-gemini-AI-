@@ -184,6 +184,7 @@ class DeviceSession:
         self._ws_send_lock = asyncio.Lock()
         self._board_mcp_lock = asyncio.Lock()
         self._closed = False
+        self._cleaned_up = False
         self.speaking = False
         self.turn_generation = 0
         self.active_tool_calls = 0
@@ -275,28 +276,44 @@ class DeviceSession:
         except Exception:
             pass
 
+    async def _on_transport_disconnect(self, where: str) -> None:
+        if not self._closed:
+            self._closed = True
+        active_sessions.pop(self.session_id, None)
+        logger.info("[%s] ESP32 WebSocket disconnected during %s", self.session_id, where)
+        if not self._cleaned_up:
+            asyncio.create_task(self.close())
+        with contextlib.suppress(Exception):
+            await self.ws.close()
+
     async def send_json(self, data: dict[str, Any]) -> None:
         if self._closed:
             return
         raw = json.dumps(data, ensure_ascii=False)
+        disconnected = False
         async with self._ws_send_lock:
             if not self._closed:
                 try:
                     await self.ws.send_text(raw)
                 except (WebSocketDisconnect, RuntimeError, OSError):
                     self._closed = True
-                    logger.info("[%s] ESP32 WebSocket disconnected during send_json", self.session_id)
+                    disconnected = True
+        if disconnected:
+            await self._on_transport_disconnect("send_json")
 
     async def send_binary(self, data: bytes) -> None:
         if self._closed:
             return
+        disconnected = False
         async with self._ws_send_lock:
             if not self._closed:
                 try:
                     await self.ws.send_bytes(data)
                 except (WebSocketDisconnect, RuntimeError, OSError):
                     self._closed = True
-                    logger.info("[%s] ESP32 WebSocket disconnected during send_binary", self.session_id)
+                    disconnected = True
+        if disconnected:
+            await self._on_transport_disconnect("send_binary")
 
     async def _send_mcp_payload(self, payload: dict[str, Any]) -> None:
         await self.send_json(
@@ -966,21 +983,24 @@ class DeviceSession:
             self.direct_photo_in_flight = False
 
     async def close(self) -> None:
-        if self._closed:
+        if self._cleaned_up:
             return
+        self._cleaned_up = True
         self._closed = True
+        active_sessions.pop(self.session_id, None)
         self._cancel_emotion_reset()
         await self.music_player.stop()
         self.mcp.cancel_all()
-        if self._reconnect_task is not None:
+        current_task = asyncio.current_task()
+        if self._reconnect_task is not None and self._reconnect_task is not current_task:
             self._reconnect_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await self._reconnect_task
-        if self._pacer_task is not None:
+        if self._pacer_task is not None and self._pacer_task is not current_task:
             self._pacer_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await self._pacer_task
-        if self._watchdog_task is not None:
+        if self._watchdog_task is not None and self._watchdog_task is not current_task:
             self._watchdog_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await self._watchdog_task

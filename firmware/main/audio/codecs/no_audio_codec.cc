@@ -86,7 +86,7 @@ NoAudioCodecSimplex::NoAudioCodecSimplex(int input_sample_rate, int output_sampl
         .id = XIAOZHI_I2S_PORT(0),
         .role = I2S_ROLE_MASTER,
 #ifdef CONFIG_GEMINI_PCM_LIVE_MODE
-        .dma_desc_num = 10,
+        .dma_desc_num = 8,
         .dma_frame_num = 360,
 #else
         .dma_desc_num = AUDIO_CODEC_DMA_DESC_NUM,
@@ -162,7 +162,7 @@ NoAudioCodecSimplex::NoAudioCodecSimplex(int input_sample_rate, int output_sampl
         .id = XIAOZHI_I2S_PORT(0),
         .role = I2S_ROLE_MASTER,
 #ifdef CONFIG_GEMINI_PCM_LIVE_MODE
-        .dma_desc_num = 10,
+        .dma_desc_num = 8,
         .dma_frame_num = 360,
 #else
         .dma_desc_num = AUDIO_CODEC_DMA_DESC_NUM,

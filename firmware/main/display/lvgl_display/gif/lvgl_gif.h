@@ -34,9 +34,9 @@ public:
     void Resume();
 
     /**
-     * Stop GIF animation and rewind to first frame
+     * Stop GIF animation and optionally rewind/render first frame
      */
-    void Stop();
+    void Stop(bool rewind_render = true);
 
     /**
      * Check if GIF is currently playing

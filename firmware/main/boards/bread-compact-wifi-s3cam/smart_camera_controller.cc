@@ -294,7 +294,21 @@ bool SmartCameraController::ParseRemindTime(const std::string& raw, time_t now, 
     return true;
 }
 
-void SmartCameraController::RefreshBoardDisplay() {
+void SmartCameraController::ScheduleBoardRefresh(bool periodic_tick) {
+    if (!periodic_tick) {
+        board_refresh_force_.store(true);
+    }
+    if (board_refresh_pending_.exchange(true)) {
+        return;
+    }
+    Application::GetInstance().Schedule([this]() {
+        board_refresh_pending_.store(false);
+        bool force = board_refresh_force_.exchange(false);
+        RefreshBoardDisplay(!force);
+    });
+}
+
+void SmartCameraController::RefreshBoardDisplay(bool non_blocking) {
     if (display_ == nullptr || viewfinder_active_.load()) {
         return;
     }
@@ -327,7 +341,7 @@ void SmartCameraController::RefreshBoardDisplay() {
         char tbuf[16];
         snprintf(tbuf, sizeof(tbuf), "%02d:%02d", mins, secs);
         int progress = (total_sec > 0) ? ((total_sec - remaining_sec) * 1000) / total_sec : 1000;
-        display_->ShowFocusBoard(tbuf, is_break, progress);
+        display_->ShowFocusBoard(tbuf, is_break, progress, non_blocking);
         return;
     }
 
@@ -346,9 +360,9 @@ void SmartCameraController::RefreshBoardDisplay() {
             snprintf(tbuf, sizeof(tbuf), colon_on ? "%02d:%02d" : "%02d %02d",
                      tm_now.tm_hour, tm_now.tm_min);
             std::string dbuf = FormatVietnameseDate(&tm_now);
-            display_->ShowClockBoard(tbuf, dbuf.c_str());
+            display_->ShowClockBoard(tbuf, dbuf.c_str(), non_blocking);
         } else {
-            display_->ShowClockBoard("--:--", "Đang đồng bộ");
+            display_->ShowClockBoard("--:--", "Đang đồng bộ", non_blocking);
         }
         return;
     }
@@ -379,7 +393,7 @@ void SmartCameraController::StartFocus(int work_minutes, int break_minutes, int 
         focus_active_ = true;
     }
 
-    Application::GetInstance().Schedule([this]() { RefreshBoardDisplay(); });
+    ScheduleBoardRefresh(false);
     ESP_LOGI(TAG, "Focus started: %d min work, %d min break, check every %d min",
              work_minutes, break_minutes, check_interval_minutes);
 }
@@ -402,7 +416,7 @@ void SmartCameraController::StopFocus() {
         return;
     }
 
-    Application::GetInstance().Schedule([this]() { RefreshBoardDisplay(); });
+    ScheduleBoardRefresh(false);
     ESP_LOGI(TAG, "Focus stopped");
 }
 
@@ -423,7 +437,7 @@ void SmartCameraController::SetClockMode(bool enabled) {
             focus_next_check_sec_ = 0;
         }
     }
-    Application::GetInstance().Schedule([this]() { RefreshBoardDisplay(); });
+    ScheduleBoardRefresh(false);
     ESP_LOGI(TAG, "Clock mode set to %s", enabled ? "ON" : "OFF");
 }
 
@@ -465,7 +479,7 @@ std::string SmartCameraController::SetNote(const std::string& text, const std::s
         note_expire_epoch_ = expire_epoch;
     }
 
-    Application::GetInstance().Schedule([this]() { RefreshBoardDisplay(); });
+    ScheduleBoardRefresh(false);
     ESP_LOGI(TAG, "Pinned note: '%s' remind='%s'", trimmed.c_str(), remind_label.c_str());
     return GetFocusStatusJson();
 }
@@ -478,7 +492,7 @@ void SmartCameraController::ClearNote() {
         note_remind_label_.clear();
         note_expire_epoch_ = 0;
     }
-    Application::GetInstance().Schedule([this]() { RefreshBoardDisplay(); });
+    ScheduleBoardRefresh(false);
     ESP_LOGI(TAG, "Pinned note cleared");
 }
 
@@ -614,6 +628,7 @@ void SmartCameraController::OnOneSecondTick() {
 
     // 3. Pomodoro Focus, Celebration, Break & Large Clock Signboard Tick
     bool should_refresh_board = false;
+    bool force_refresh_board = false;
     bool focus_just_finished = false;
     bool trigger_celebrate_now = false;
     bool send_celebrate_trigger = false;
@@ -689,6 +704,7 @@ void SmartCameraController::OnOneSecondTick() {
                     focus_total_sec_ = break_minutes_ * 60;
                     focus_remaining_sec_ = focus_total_sec_;
                     should_refresh_board = true;
+                    force_refresh_board = true;
                 } else {
                     focus_phase_ = FocusPhase::kIdle;
                     focus_active_ = false;
@@ -769,7 +785,7 @@ void SmartCameraController::OnOneSecondTick() {
     }
 
     if (should_refresh_board && !viewfinder_active_.load()) {
-        Application::GetInstance().Schedule([this]() { RefreshBoardDisplay(); });
+        ScheduleBoardRefresh(!force_refresh_board);
     }
 
     if (run_posture_check) {

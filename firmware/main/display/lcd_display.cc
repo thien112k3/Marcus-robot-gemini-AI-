@@ -346,7 +346,7 @@ LcdDisplay::~LcdDisplay() {
 
     // Clean up GIF controller
     if (gif_controller_) {
-        gif_controller_->Stop();
+        gif_controller_->Stop(false);
         if (emoji_image_ != nullptr) {
             lv_image_set_src(emoji_image_, nullptr);
         }
@@ -1589,7 +1589,7 @@ bool LcdDisplay::PlayGifAssetLocked(const std::string& asset_name, bool play_onc
     }
 
     if (gif_controller_) {
-        gif_controller_->Stop();
+        gif_controller_->Stop(false);
         if (emoji_image_ != nullptr) {
             lv_image_set_src(emoji_image_, nullptr);
         }
@@ -2005,11 +2005,20 @@ void LcdDisplay::EnsureClockBoardGifLocked() {
     }
 }
 
-void LcdDisplay::ShowClockBoard(const char* time_text, const char* date_text) {
+void LcdDisplay::ShowClockBoard(const char* time_text, const char* date_text, bool non_blocking) {
     if (!setup_ui_called_ || board_overlay_ == nullptr) {
         return;
     }
-    DisplayLockGuard lock(this);
+    if (!Lock(non_blocking ? 50 : 30000)) {
+        if (!non_blocking) {
+            ESP_LOGE(TAG, "Failed to lock display");
+        }
+        return;
+    }
+    struct UnlockGuard {
+        LcdDisplay* self;
+        ~UnlockGuard() { self->Unlock(); }
+    } unlock_guard{this};
     BoardMode prev = board_mode_.exchange(BoardMode::kClock);
     EnsureClockBoardGifLocked();
 
@@ -2034,11 +2043,21 @@ void LcdDisplay::ShowClockBoard(const char* time_text, const char* date_text) {
     }
 }
 
-void LcdDisplay::ShowFocusBoard(const char* countdown_text, bool is_break, int progress_permille) {
+void LcdDisplay::ShowFocusBoard(const char* countdown_text, bool is_break, int progress_permille,
+                                bool non_blocking) {
     if (!setup_ui_called_ || board_overlay_ == nullptr) {
         return;
     }
-    DisplayLockGuard lock(this);
+    if (!Lock(non_blocking ? 50 : 30000)) {
+        if (!non_blocking) {
+            ESP_LOGE(TAG, "Failed to lock display");
+        }
+        return;
+    }
+    struct UnlockGuard {
+        LcdDisplay* self;
+        ~UnlockGuard() { self->Unlock(); }
+    } unlock_guard{this};
     BoardMode target = is_break ? BoardMode::kBreak : BoardMode::kFocus;
     BoardMode prev = board_mode_.exchange(target);
     EnsureClockBoardGifLocked();
