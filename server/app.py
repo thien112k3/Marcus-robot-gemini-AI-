@@ -39,6 +39,7 @@ from music_player import (
     list_local_tracks,
     resolve_track,
 )
+from pc_monitor import pc_monitor
 
 logging.basicConfig(
     level=logging.INFO,
@@ -74,6 +75,8 @@ _BOARD_MCP_TOOLS: frozenset[str] = frozenset(
     {
         "self__screen__set_clock_mode",
         "self.screen.set_clock_mode",
+        "self__screen__set_pc_monitor",
+        "self.screen.set_pc_monitor",
         "self__screen__set_note",
         "self.screen.set_note",
         "self__screen__clear_note",
@@ -207,6 +210,7 @@ class DeviceSession:
         self._pending_detect_texts: list[str] = []
         self._fast_emotion_reset = False
         self.clock_mode = False
+        self.pc_monitor_mode = False
         self.note_text = ""
         self.note_remind_at = ""
         self.focus_active = False
@@ -231,6 +235,7 @@ class DeviceSession:
             {
                 "type": "board",
                 "clock_mode": self.clock_mode,
+                "pc_monitor_mode": self.pc_monitor_mode,
                 "note_text": self.note_text,
                 "note_remind_at": self.note_remind_at,
                 "focus_active": self.focus_active,
@@ -243,6 +248,8 @@ class DeviceSession:
             return
         if "clock_mode" in output:
             self.clock_mode = bool(output["clock_mode"])
+        if "pc_monitor_mode" in output:
+            self.pc_monitor_mode = bool(output["pc_monitor_mode"])
         if "note_active" in output:
             if output["note_active"]:
                 self.note_text = str(output.get("note_text") or "")
@@ -1343,6 +1350,7 @@ async def get_status(request: Request) -> JSONResponse:
             "music_title": s.music_title,
             "music_source": s.music_source,
             "clock_mode": s.clock_mode,
+            "pc_monitor_mode": s.pc_monitor_mode,
             "note_text": s.note_text,
             "note_remind_at": s.note_remind_at,
             "focus_active": s.focus_active,
@@ -1423,6 +1431,47 @@ async def chat_text(request: Request) -> JSONResponse:
         return JSONResponse({"ok": True, "mode": "pc_rest", "reply": reply})
     except Exception as exc:
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+
+@app.get("/api/pc-stats")
+async def get_pc_stats_api() -> JSONResponse:
+    return JSONResponse(pc_monitor.get_stats())
+
+
+@app.post("/api/pc-stats/push")
+async def push_pc_stats_api(request: Request) -> JSONResponse:
+    body = await request.json()
+    if not isinstance(body, dict):
+        return JSONResponse({"ok": False, "error": "Invalid JSON body"}, status_code=400)
+    pc_monitor.update_pushed(body)
+    return JSONResponse({"ok": True})
+
+
+@app.post("/api/pc-monitor")
+async def set_pc_monitor_api(request: Request) -> JSONResponse:
+    body = await request.json()
+    enabled = bool((body or {}).get("enabled", True))
+    session = get_target_session()
+    if session is None:
+        return JSONResponse(
+            {"ok": False, "error": "ESP32 đang ở chế độ chờ — bấm nút BOOT hoặc gọi 'Hi, ESP' trước khi bấm nút."},
+            status_code=400,
+        )
+    try:
+        async with session._board_mcp_lock:
+            output = await session.mcp.call_tool("self.screen.set_pc_monitor", {"enabled": enabled}, timeout=8.0)
+        await session.sync_board_from_output(output)
+        return JSONResponse({"ok": True, "pc_monitor_mode": session.pc_monitor_mode, "result": output})
+    except asyncio.TimeoutError:
+        logger.warning("[%s] /api/pc-monitor timeout after 8s", session.session_id)
+        return JSONResponse(
+            {"ok": False, "error": "ESP32 phản hồi chậm (timeout 8s) — thử bấm lại nhé."},
+            status_code=504,
+        )
+    except Exception as exc:
+        err_msg = str(exc) or type(exc).__name__
+        logger.warning("[%s] /api/pc-monitor failed: %s", session.session_id, err_msg)
+        return JSONResponse({"ok": False, "error": err_msg}, status_code=400)
 
 
 @app.post("/api/clock-mode")

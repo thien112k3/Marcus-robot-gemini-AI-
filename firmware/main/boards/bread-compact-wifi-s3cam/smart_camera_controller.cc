@@ -9,10 +9,12 @@
 
 #include "application.h"
 #include "assets/lang_config.h"
+#include "backlight.h"
 #include "board.h"
 #include "esp32_camera.h"
 #include "lcd_display.h"
 #include "mcp_server.h"
+#include "settings.h"
 
 #define TAG "SmartCamera"
 
@@ -47,6 +49,13 @@ SmartCameraController::SmartCameraController(Esp32Camera* camera, LcdDisplay* di
 
 SmartCameraController::~SmartCameraController() {
     CloseViewfinder();
+    pc_monitor_mode_ = false;
+    if (pc_monitor_task_ != nullptr) {
+        for (int i = 0; i < 40 && pc_monitor_task_ != nullptr; i++) {
+            vTaskDelay(pdMS_TO_TICKS(20));
+        }
+    }
+    RestoreNightDimming();
     if (camera_ != nullptr) {
         camera_->SetBeforeCaptureCallback(nullptr);
     }
@@ -321,6 +330,9 @@ void SmartCameraController::RefreshBoardDisplay(bool non_blocking) {
     std::string remind_copy;
     bool clock_on = false;
     bool colon_on = true;
+    bool clock_sleeping = false;
+    bool pc_mon_on = false;
+    LcdDisplay::PcMonitorStats pc_stats_copy;
 
     {
         std::lock_guard<std::mutex> lock(board_mutex_);
@@ -332,6 +344,9 @@ void SmartCameraController::RefreshBoardDisplay(bool non_blocking) {
         remind_copy = note_remind_label_;
         clock_on = clock_mode_;
         colon_on = clock_colon_on_;
+        clock_sleeping = clock_sleeping_;
+        pc_mon_on = pc_monitor_mode_.load();
+        pc_stats_copy = pc_stats_;
     }
 
     if (phase == FocusPhase::kFocus || phase == FocusPhase::kBreak) {
@@ -351,6 +366,11 @@ void SmartCameraController::RefreshBoardDisplay(bool non_blocking) {
         return;
     }
 
+    if (pc_mon_on) {
+        display_->ShowPcMonitorBoard(pc_stats_copy, non_blocking);
+        return;
+    }
+
     if (clock_on) {
         time_t now = time(nullptr);
         struct tm tm_now {};
@@ -360,9 +380,9 @@ void SmartCameraController::RefreshBoardDisplay(bool non_blocking) {
             snprintf(tbuf, sizeof(tbuf), colon_on ? "%02d:%02d" : "%02d %02d",
                      tm_now.tm_hour, tm_now.tm_min);
             std::string dbuf = FormatVietnameseDate(&tm_now);
-            display_->ShowClockBoard(tbuf, dbuf.c_str(), non_blocking);
+            display_->ShowClockBoard(tbuf, dbuf.c_str(), non_blocking, clock_sleeping);
         } else {
-            display_->ShowClockBoard("--:--", "Đang đồng bộ", non_blocking);
+            display_->ShowClockBoard("--:--", "Đang đồng bộ", non_blocking, clock_sleeping);
         }
         return;
     }
@@ -380,6 +400,9 @@ void SmartCameraController::StartFocus(int work_minutes, int break_minutes, int 
     {
         std::lock_guard<std::mutex> lock(board_mutex_);
         clock_mode_ = false;
+        clock_mode_elapsed_sec_ = 0;
+        clock_sleeping_ = false;
+        pc_monitor_mode_ = false;
         focus_interval_sec_ = check_interval_minutes * 60;
         focus_total_sec_ = work_minutes * 60;
         focus_remaining_sec_ = focus_total_sec_;
@@ -393,6 +416,7 @@ void SmartCameraController::StartFocus(int work_minutes, int break_minutes, int 
         focus_active_ = true;
     }
 
+    RestoreNightDimming();
     ScheduleBoardRefresh(false);
     ESP_LOGI(TAG, "Focus started: %d min work, %d min break, check every %d min",
              work_minutes, break_minutes, check_interval_minutes);
@@ -420,12 +444,98 @@ void SmartCameraController::StopFocus() {
     ESP_LOGI(TAG, "Focus stopped");
 }
 
+void SmartCameraController::RestoreNightDimming() {
+    bool should_restore = false;
+    uint8_t restore_val = 80;
+    {
+        std::lock_guard<std::mutex> lock(board_mutex_);
+        if (clock_night_dimmed_) {
+            clock_night_dimmed_ = false;
+            restore_val = saved_brightness_;
+            should_restore = true;
+        }
+    }
+    if (should_restore) {
+        if (auto* bl = Board::GetInstance().GetBacklight()) {
+            bl->SetBrightness(restore_val, false);
+        }
+    }
+}
+
 void SmartCameraController::SetClockMode(bool enabled) {
     {
         std::lock_guard<std::mutex> lock(board_mutex_);
         clock_mode_ = enabled;
         clock_colon_on_ = true;
-        if (enabled && (focus_active_.load() || focus_phase_ != FocusPhase::kIdle)) {
+        clock_mode_elapsed_sec_ = 0;
+        clock_sleeping_ = false;
+        if (enabled) {
+            pc_monitor_mode_ = false;
+            if (focus_active_.load() || focus_phase_ != FocusPhase::kIdle) {
+                focus_active_ = false;
+                focus_phase_ = FocusPhase::kIdle;
+                focus_total_sec_ = 0;
+                focus_remaining_sec_ = 0;
+                celebrate_trigger_sent_ = false;
+                celebrate_saw_speaking_ = false;
+                celebrate_elapsed_sec_ = 0;
+                celebrate_after_speech_sec_ = 0;
+                focus_next_check_sec_ = 0;
+            }
+        }
+    }
+    RestoreNightDimming();
+    ScheduleBoardRefresh(false);
+    ESP_LOGI(TAG, "Clock mode set to %s", enabled ? "ON" : "OFF");
+}
+
+bool SmartCameraController::IsClockMode() const {
+    std::lock_guard<std::mutex> lock(board_mutex_);
+    return clock_mode_;
+}
+
+std::string SmartCameraController::ResolvePcStatsUrl() const {
+    auto extract_origin = [](std::string raw) -> std::string {
+        if (raw.rfind("wss://", 0) == 0) {
+            raw.replace(0, 6, "https://");
+        } else if (raw.rfind("ws://", 0) == 0) {
+            raw.replace(0, 5, "http://");
+        }
+        if (raw.rfind("http://", 0) != 0 && raw.rfind("https://", 0) != 0) {
+            return "";
+        }
+        size_t scheme_end = raw.find("://");
+        size_t slash = raw.find('/', scheme_end + 3);
+        if (slash != std::string::npos) {
+            raw = raw.substr(0, slash);
+        }
+        return raw;
+    };
+
+    Settings ws_settings("websocket", false);
+    std::string origin = extract_origin(ws_settings.GetString("url"));
+    if (origin.empty()) {
+        Settings wifi_settings("wifi", false);
+        origin = extract_origin(wifi_settings.GetString("ota_url"));
+    }
+#ifdef CONFIG_OTA_URL
+    if (origin.empty()) {
+        origin = extract_origin(CONFIG_OTA_URL);
+    }
+#endif
+    if (origin.empty()) {
+        return "";
+    }
+    return origin + "/api/pc-stats";
+}
+
+void SmartCameraController::SetPcMonitorMode(bool enabled) {
+    {
+        std::lock_guard<std::mutex> lock(board_mutex_);
+        if (enabled) {
+            clock_mode_ = false;
+            clock_mode_elapsed_sec_ = 0;
+            clock_sleeping_ = false;
             focus_active_ = false;
             focus_phase_ = FocusPhase::kIdle;
             focus_total_sec_ = 0;
@@ -435,15 +545,130 @@ void SmartCameraController::SetClockMode(bool enabled) {
             celebrate_elapsed_sec_ = 0;
             celebrate_after_speech_sec_ = 0;
             focus_next_check_sec_ = 0;
+            pc_stats_ = LcdDisplay::PcMonitorStats{};
+            pc_monitor_mode_ = true;
+        } else {
+            pc_monitor_mode_ = false;
         }
     }
+    RestoreNightDimming();
+
+    if (enabled && pc_monitor_task_ == nullptr) {
+        BaseType_t ok = xTaskCreatePinnedToCore(
+            &SmartCameraController::PcMonitorTaskEntry,
+            "pc_mon_poll",
+            4096,
+            this,
+            1,
+            &pc_monitor_task_,
+            0);
+        if (ok != pdPASS) {
+            ESP_LOGE(TAG, "Failed to create pc_mon_poll task");
+            pc_monitor_task_ = nullptr;
+        }
+    }
+
     ScheduleBoardRefresh(false);
-    ESP_LOGI(TAG, "Clock mode set to %s", enabled ? "ON" : "OFF");
+    ESP_LOGI(TAG, "PC monitor mode set to %s", enabled ? "ON" : "OFF");
 }
 
-bool SmartCameraController::IsClockMode() const {
-    std::lock_guard<std::mutex> lock(board_mutex_);
-    return clock_mode_;
+void SmartCameraController::PcMonitorTaskEntry(void* arg) {
+    auto* self = static_cast<SmartCameraController*>(arg);
+    self->PcMonitorLoop();
+}
+
+void SmartCameraController::PcMonitorLoop() {
+    ESP_LOGI(TAG, "PC monitor polling started");
+    int fail_count = 0;
+    std::string url = ResolvePcStatsUrl();
+    ESP_LOGI(TAG, "PC monitor URL: %s", url.c_str());
+
+    while (pc_monitor_mode_.load()) {
+        bool updated = false;
+        if (url.empty()) {
+            url = ResolvePcStatsUrl();
+        }
+        if (!url.empty()) {
+            auto network = Board::GetInstance().GetNetwork();
+            if (network != nullptr) {
+                auto http = network->CreateHttp(2);
+                if (http != nullptr) {
+                    http->SetTimeout(3500);
+                    if (http->Open("GET", url)) {
+                        auto code = http->GetStatusCode();
+                        if (code && *code == 200) {
+                            std::string body = http->ReadAll();
+                            cJSON* root = cJSON_Parse(body.c_str());
+                            if (cJSON_IsObject(root)) {
+                                LcdDisplay::PcMonitorStats s;
+                                s.online = true;
+                                auto get_int = [root](const char* key, int def = 0) {
+                                    auto* item = cJSON_GetObjectItem(root, key);
+                                    return cJSON_IsNumber(item) ? item->valueint : def;
+                                };
+                                auto get_str = [root](const char* key, const char* def) {
+                                    auto* item = cJSON_GetObjectItem(root, key);
+                                    return (cJSON_IsString(item) && item->valuestring)
+                                               ? std::string(item->valuestring)
+                                               : std::string(def);
+                                };
+                                s.cpu_pct = std::clamp(get_int("cpu_pct", 0), 0, 100);
+                                s.ram_pct = std::clamp(get_int("ram_pct", 0), 0, 100);
+                                s.disk_pct = std::clamp(get_int("disk_pct", 0), 0, 100);
+                                s.metric4_pct = std::clamp(get_int("metric4_pct", 0), 0, 100);
+                                auto* warn_item = cJSON_GetObjectItem(root, "metric4_warn");
+                                s.metric4_warn = cJSON_IsBool(warn_item) && cJSON_IsTrue(warn_item);
+                                s.metric4_label = get_str("metric4_label", "Temp");
+                                s.metric4_val = get_str("metric4_val", "--");
+                                s.net_down_text = get_str("net_down_text", "0 KB/s");
+                                s.net_up_text = get_str("net_up_text", "0 KB/s");
+                                cJSON_Delete(root);
+
+                                {
+                                    std::lock_guard<std::mutex> lock(board_mutex_);
+                                    pc_stats_ = std::move(s);
+                                }
+                                fail_count = 0;
+                                updated = true;
+                            } else if (root != nullptr) {
+                                cJSON_Delete(root);
+                            }
+                        }
+                        http->Close();
+                    }
+                }
+            }
+        }
+
+        if (updated) {
+            if (pc_monitor_mode_.load()) {
+                ScheduleBoardRefresh(true);
+            }
+        } else {
+            fail_count++;
+            if (fail_count >= 5) {
+                bool changed = false;
+                {
+                    std::lock_guard<std::mutex> lock(board_mutex_);
+                    if (pc_stats_.online) {
+                        pc_stats_.online = false;
+                        changed = true;
+                    }
+                }
+                if (changed && pc_monitor_mode_.load()) {
+                    ScheduleBoardRefresh(true);
+                }
+            }
+        }
+
+        for (int i = 0; i < 25 && pc_monitor_mode_.load(); i++) {
+            vTaskDelay(pdMS_TO_TICKS(100));
+        }
+    }
+
+    ESP_LOGI(TAG, "PC monitor polling stopped");
+    pc_monitor_task_ = nullptr;
+    vTaskDelete(nullptr);
 }
 
 std::string SmartCameraController::SetNote(const std::string& text, const std::string& remind_at,
@@ -516,6 +741,8 @@ std::string SmartCameraController::GetFocusStatusJson() const {
     cJSON_AddNumberToObject(root, "break_minutes", break_minutes_);
     cJSON_AddNumberToObject(root, "check_interval_minutes", focus_interval_sec_ / 60);
     cJSON_AddBoolToObject(root, "clock_mode", clock_mode_);
+    cJSON_AddBoolToObject(root, "clock_sleeping", clock_sleeping_);
+    cJSON_AddBoolToObject(root, "pc_monitor_mode", pc_monitor_mode_.load());
     cJSON_AddBoolToObject(root, "note_active", note_active_);
     cJSON_AddStringToObject(root, "note_text", note_text_.c_str());
     cJSON_AddStringToObject(root, "note_remind_at", note_remind_label_.c_str());
@@ -629,6 +856,8 @@ void SmartCameraController::OnOneSecondTick() {
     // 3. Pomodoro Focus, Celebration, Break & Large Clock Signboard Tick
     bool should_refresh_board = false;
     bool force_refresh_board = false;
+    bool want_night_dim = false;
+    bool want_night_restore = false;
     bool focus_just_finished = false;
     bool trigger_celebrate_now = false;
     bool send_celebrate_trigger = false;
@@ -722,10 +951,60 @@ void SmartCameraController::OnOneSecondTick() {
             } else {
                 should_refresh_board = true;
             }
-        } else if (clock_mode_ && !note_active_) {
+        } else if (clock_mode_ && !note_active_ && !pc_monitor_mode_.load()) {
             clock_colon_on_ = !clock_colon_on_;
             should_refresh_board = true;
+
+            time_t now = time(nullptr);
+            struct tm tm_now {};
+            localtime_r(&now, &tm_now);
+            bool time_valid = (tm_now.tm_year >= 2025 - 1900);
+            bool in_sleep_hours =
+                time_valid && (tm_now.tm_hour == 12 || tm_now.tm_hour >= 19 || tm_now.tm_hour < 6);
+            bool is_night = time_valid && (tm_now.tm_hour >= 19 || tm_now.tm_hour < 6);
+
+            auto dev_state = Application::GetInstance().GetDeviceState();
+            if (dev_state == kDeviceStateSpeaking) {
+                clock_mode_elapsed_sec_ = 0;
+            } else if (clock_mode_elapsed_sec_ < 3600) {
+                clock_mode_elapsed_sec_++;
+            }
+
+            bool want_sleep = in_sleep_hours && (clock_mode_elapsed_sec_ >= 300);
+            if (want_sleep != clock_sleeping_) {
+                clock_sleeping_ = want_sleep;
+                force_refresh_board = true;
+                if (want_sleep && is_night) {
+                    want_night_dim = true;
+                } else if (!want_sleep) {
+                    want_night_restore = true;
+                }
+            }
         }
+    }
+
+    if (want_night_dim) {
+        Application::GetInstance().Schedule([this]() {
+            auto* bl = Board::GetInstance().GetBacklight();
+            if (bl == nullptr) {
+                return;
+            }
+            bool do_dim = false;
+            {
+                std::lock_guard<std::mutex> lock(board_mutex_);
+                if (clock_sleeping_ && !clock_night_dimmed_) {
+                    saved_brightness_ = std::max<uint8_t>(bl->brightness(), 40);
+                    clock_night_dimmed_ = true;
+                    do_dim = true;
+                }
+            }
+            if (do_dim) {
+                bl->SetBrightness(35, false);
+                ESP_LOGI(TAG, "Clock sleep night dimming ON (saved=%u%% -> 35%%)", saved_brightness_);
+            }
+        });
+    } else if (want_night_restore) {
+        Application::GetInstance().Schedule([this]() { RestoreNightDimming(); });
     }
 
     if (focus_just_finished) {
@@ -932,6 +1211,17 @@ void SmartCameraController::InitializeTools() {
         [this](const PropertyList& properties) -> ReturnValue {
             bool enabled = properties["enabled"].value<bool>();
             SetClockMode(enabled);
+            return GetFocusStatusJson();
+        });
+
+    mcp.AddTool(
+        "self.screen.set_pc_monitor",
+        "Show or hide the wireless PC/laptop hardware monitor signboard (CPU, RAM, Disk, Temp/Battery, Network speed). "
+        "Call when the user asks to monitor or check PC/laptop stats or turn off PC monitor.",
+        PropertyList({Property("enabled", kPropertyTypeBoolean, true)}),
+        [this](const PropertyList& properties) -> ReturnValue {
+            bool enabled = properties["enabled"].value<bool>();
+            SetPcMonitorMode(enabled);
             return GetFocusStatusJson();
         });
 

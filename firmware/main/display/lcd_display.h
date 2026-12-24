@@ -67,6 +67,20 @@ public:
         kFocus,
         kBreak,
         kNote,
+        kPcMonitor,
+    };
+
+    struct PcMonitorStats {
+        bool online = false;
+        int cpu_pct = 0;
+        int ram_pct = 0;
+        int disk_pct = 0;
+        int metric4_pct = 0;
+        bool metric4_warn = false;
+        std::string metric4_label = "Temp";
+        std::string metric4_val = "--";
+        std::string net_down_text = "0 KB/s";
+        std::string net_up_text = "0 KB/s";
     };
 
 protected:
@@ -78,7 +92,15 @@ protected:
     lv_obj_t* board_bar_fill_ = nullptr;
     lv_obj_t* board_note_title_label_ = nullptr;
     lv_obj_t* board_note_body_label_ = nullptr;
-    void EnsureClockBoardGifLocked();
+    lv_obj_t* pc_monitor_overlay_ = nullptr;
+    lv_obj_t* pc_metric_name_[4] = {};
+    lv_obj_t* pc_metric_bar_fill_[4] = {};
+    lv_obj_t* pc_metric_val_[4] = {};
+    lv_obj_t* pc_net_down_label_ = nullptr;
+    lv_obj_t* pc_net_up_label_ = nullptr;
+    lv_obj_t* pc_offline_label_ = nullptr;
+    void EnsureClockBoardGifLocked(bool sleeping = false);
+    void EnsurePcMonitorGifLocked();
 
     void InitializeLcdThemes();
     void ShowEmotion();
@@ -110,10 +132,12 @@ public:
     void StopLiveCameraView();
     bool IsLiveCameraViewActive() const { return live_cam_active_.load(); }
 
-    void ShowClockBoard(const char* time_text, const char* date_text, bool non_blocking = false);
+    void ShowClockBoard(const char* time_text, const char* date_text, bool non_blocking = false,
+                        bool sleeping = false);
     void ShowFocusBoard(const char* countdown_text, bool is_break, int progress_permille,
                         bool non_blocking = false);
     void ShowNoteBoard(const char* header_text, const char* body_text);
+    void ShowPcMonitorBoard(const PcMonitorStats& stats, bool non_blocking = false);
     void HideBoard(bool restore_neutral = false);
     bool IsBoardVisible() const { return board_mode_.load() != BoardMode::kNone; }
 };

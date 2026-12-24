@@ -337,6 +337,10 @@ LcdDisplay::~LcdDisplay() {
         lv_obj_del(board_overlay_);
         board_overlay_ = nullptr;
     }
+    if (pc_monitor_overlay_ != nullptr) {
+        lv_obj_del(pc_monitor_overlay_);
+        pc_monitor_overlay_ = nullptr;
+    }
     for (int i = 0; i < 2; i++) {
         if (live_cam_buf_[i] != nullptr) {
             heap_caps_free(live_cam_buf_[i]);
@@ -1053,6 +1057,79 @@ void LcdDisplay::SetupUI() {
     lv_obj_align(board_note_body_label_, LV_ALIGN_TOP_MID, 0, 20);
     lv_obj_add_flag(board_note_body_label_, LV_OBJ_FLAG_HIDDEN);
 
+    /* PC Monitor overlay anchored over pc_monitor.gif blank interior (x=20..220, y=112..228) */
+    pc_monitor_overlay_ = lv_obj_create(screen);
+    lv_obj_set_size(pc_monitor_overlay_, 200, 116);
+    lv_obj_align(pc_monitor_overlay_, LV_ALIGN_TOP_MID, 0, 112);
+    lv_obj_set_style_bg_opa(pc_monitor_overlay_, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(pc_monitor_overlay_, 0, 0);
+    lv_obj_set_style_pad_all(pc_monitor_overlay_, 0, 0);
+    lv_obj_set_scrollbar_mode(pc_monitor_overlay_, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_remove_flag(pc_monitor_overlay_, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(pc_monitor_overlay_, LV_OBJ_FLAG_HIDDEN);
+
+    static const char* kPcRowNames[4] = {"CPU", "RAM", "Disk", "Temp"};
+    for (int i = 0; i < 4; i++) {
+        int32_t row_y = 4 + i * 23;
+        pc_metric_name_[i] = lv_label_create(pc_monitor_overlay_);
+        lv_obj_set_width(pc_metric_name_[i], 44);
+        lv_obj_set_pos(pc_metric_name_[i], 4, row_y);
+        lv_obj_set_style_text_color(pc_metric_name_[i], lv_color_hex(0x5B1F37), 0);
+        lv_obj_set_style_text_align(pc_metric_name_[i], LV_TEXT_ALIGN_LEFT, 0);
+        lv_label_set_text(pc_metric_name_[i], kPcRowNames[i]);
+
+        lv_obj_t* track = lv_obj_create(pc_monitor_overlay_);
+        lv_obj_set_size(track, 94, 12);
+        lv_obj_set_pos(track, 50, row_y + 4);
+        lv_obj_set_style_radius(track, 6, 0);
+        lv_obj_set_style_border_width(track, 0, 0);
+        lv_obj_set_style_pad_all(track, 0, 0);
+        lv_obj_set_style_bg_color(track, lv_color_hex(0xFCE7F3), 0);
+        lv_obj_set_style_bg_opa(track, LV_OPA_COVER, 0);
+        lv_obj_set_scrollbar_mode(track, LV_SCROLLBAR_MODE_OFF);
+        lv_obj_remove_flag(track, LV_OBJ_FLAG_SCROLLABLE);
+
+        pc_metric_bar_fill_[i] = lv_obj_create(track);
+        lv_obj_set_size(pc_metric_bar_fill_[i], 0, 12);
+        lv_obj_align(pc_metric_bar_fill_[i], LV_ALIGN_LEFT_MID, 0, 0);
+        lv_obj_set_style_radius(pc_metric_bar_fill_[i], 6, 0);
+        lv_obj_set_style_border_width(pc_metric_bar_fill_[i], 0, 0);
+        lv_obj_set_style_pad_all(pc_metric_bar_fill_[i], 0, 0);
+        lv_obj_set_style_bg_color(pc_metric_bar_fill_[i], lv_color_hex(0xEC4899), 0);
+        lv_obj_set_style_bg_opa(pc_metric_bar_fill_[i], LV_OPA_COVER, 0);
+        lv_obj_set_scrollbar_mode(pc_metric_bar_fill_[i], LV_SCROLLBAR_MODE_OFF);
+        lv_obj_remove_flag(pc_metric_bar_fill_[i], LV_OBJ_FLAG_SCROLLABLE);
+
+        pc_metric_val_[i] = lv_label_create(pc_monitor_overlay_);
+        lv_obj_set_width(pc_metric_val_[i], 50);
+        lv_obj_set_pos(pc_metric_val_[i], 146, row_y);
+        lv_obj_set_style_text_color(pc_metric_val_[i], lv_color_hex(0xE11D48), 0);
+        lv_obj_set_style_text_align(pc_metric_val_[i], LV_TEXT_ALIGN_RIGHT, 0);
+        lv_label_set_text(pc_metric_val_[i], "--");
+    }
+
+    pc_net_down_label_ = lv_label_create(pc_monitor_overlay_);
+    lv_obj_set_width(pc_net_down_label_, 94);
+    lv_obj_set_pos(pc_net_down_label_, 4, 95);
+    lv_obj_set_style_text_color(pc_net_down_label_, lv_color_hex(0x5B1F37), 0);
+    lv_obj_set_style_text_align(pc_net_down_label_, LV_TEXT_ALIGN_LEFT, 0);
+    lv_label_set_text(pc_net_down_label_, "D: 0 KB/s");
+
+    pc_net_up_label_ = lv_label_create(pc_monitor_overlay_);
+    lv_obj_set_width(pc_net_up_label_, 94);
+    lv_obj_set_pos(pc_net_up_label_, 102, 95);
+    lv_obj_set_style_text_color(pc_net_up_label_, lv_color_hex(0x5B1F37), 0);
+    lv_obj_set_style_text_align(pc_net_up_label_, LV_TEXT_ALIGN_RIGHT, 0);
+    lv_label_set_text(pc_net_up_label_, "U: 0 KB/s");
+
+    pc_offline_label_ = lv_label_create(pc_monitor_overlay_);
+    lv_obj_set_width(pc_offline_label_, 180);
+    lv_obj_set_style_text_color(pc_offline_label_, lv_color_hex(0x5B1F37), 0);
+    lv_obj_set_style_text_align(pc_offline_label_, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_text(pc_offline_label_, "PC Offline\nDang cho ket noi...");
+    lv_obj_center(pc_offline_label_);
+    lv_obj_add_flag(pc_offline_label_, LV_OBJ_FLAG_HIDDEN);
+
     /* Middle layer: preview_image_ - centered display */
     preview_image_ = lv_image_create(screen);
     lv_obj_set_size(preview_image_, width_ / 2, height_ / 2);
@@ -1262,7 +1339,12 @@ void LcdDisplay::SetPreviewImage(std::unique_ptr<LvglImage> image) {
             if (emoji_image_ != nullptr) {
                 lv_obj_invalidate(emoji_image_);
             }
-            if (board_mode_.load() != BoardMode::kNone && board_overlay_ != nullptr) {
+            BoardMode bm = board_mode_.load();
+            if (bm == BoardMode::kPcMonitor) {
+                if (pc_monitor_overlay_ != nullptr) {
+                    lv_obj_remove_flag(pc_monitor_overlay_, LV_OBJ_FLAG_HIDDEN);
+                }
+            } else if (bm != BoardMode::kNone && board_overlay_ != nullptr) {
                 lv_obj_remove_flag(board_overlay_, LV_OBJ_FLAG_HIDDEN);
             }
         }
@@ -1283,6 +1365,9 @@ void LcdDisplay::SetPreviewImage(std::unique_ptr<LvglImage> image) {
     }
     if (board_overlay_ != nullptr) {
         lv_obj_add_flag(board_overlay_, LV_OBJ_FLAG_HIDDEN);
+    }
+    if (pc_monitor_overlay_ != nullptr) {
+        lv_obj_add_flag(pc_monitor_overlay_, LV_OBJ_FLAG_HIDDEN);
     }
     lv_obj_add_flag(emoji_box_, LV_OBJ_FLAG_HIDDEN);
     lv_obj_remove_flag(preview_image_, LV_OBJ_FLAG_HIDDEN);
@@ -1400,6 +1485,9 @@ bool LcdDisplay::StartLiveCameraView(const char* banner_text, const char* hint_t
     if (board_overlay_ != nullptr) {
         lv_obj_add_flag(board_overlay_, LV_OBJ_FLAG_HIDDEN);
     }
+    if (pc_monitor_overlay_ != nullptr) {
+        lv_obj_add_flag(pc_monitor_overlay_, LV_OBJ_FLAG_HIDDEN);
+    }
     lv_obj_remove_flag(live_cam_overlay_, LV_OBJ_FLAG_HIDDEN);
     lv_obj_move_foreground(live_cam_overlay_);
     live_cam_active_ = true;
@@ -1459,7 +1547,12 @@ void LcdDisplay::StopLiveCameraView() {
         if (emoji_image_ != nullptr) {
             lv_obj_invalidate(emoji_image_);
         }
-        if (board_mode_.load() != BoardMode::kNone && board_overlay_ != nullptr) {
+        BoardMode bm = board_mode_.load();
+        if (bm == BoardMode::kPcMonitor) {
+            if (pc_monitor_overlay_ != nullptr) {
+                lv_obj_remove_flag(pc_monitor_overlay_, LV_OBJ_FLAG_HIDDEN);
+            }
+        } else if (bm != BoardMode::kNone && board_overlay_ != nullptr) {
             lv_obj_remove_flag(board_overlay_, LV_OBJ_FLAG_HIDDEN);
         }
     }
@@ -1840,6 +1933,23 @@ void LcdDisplay::SetTheme(Theme* theme) {
     if (board_note_body_label_ != nullptr) {
         lv_obj_set_style_text_font(board_note_body_label_, text_font, 0);
     }
+    for (int i = 0; i < 4; i++) {
+        if (pc_metric_name_[i] != nullptr) {
+            lv_obj_set_style_text_font(pc_metric_name_[i], text_font, 0);
+        }
+        if (pc_metric_val_[i] != nullptr) {
+            lv_obj_set_style_text_font(pc_metric_val_[i], text_font, 0);
+        }
+    }
+    if (pc_net_down_label_ != nullptr) {
+        lv_obj_set_style_text_font(pc_net_down_label_, text_font, 0);
+    }
+    if (pc_net_up_label_ != nullptr) {
+        lv_obj_set_style_text_font(pc_net_up_label_, text_font, 0);
+    }
+    if (pc_offline_label_ != nullptr) {
+        lv_obj_set_style_text_font(pc_offline_label_, text_font, 0);
+    }
     if (live_cam_banner_label_ != nullptr) {
         lv_obj_set_style_text_font(live_cam_banner_label_, text_font, 0);
     }
@@ -1986,11 +2096,37 @@ void LcdDisplay::SetTheme(Theme* theme) {
     Display::SetTheme(lvgl_theme);
 }
 
-void LcdDisplay::EnsureClockBoardGifLocked() {
+void LcdDisplay::EnsureClockBoardGifLocked(bool sleeping) {
     if (clock_label_ != nullptr) {
         lv_obj_add_flag(clock_label_, LV_OBJ_FLAG_HIDDEN);
     }
-    if (current_emotion_ != "clock_board" || !emotion_uses_image_) {
+    if (pc_monitor_overlay_ != nullptr) {
+        lv_obj_add_flag(pc_monitor_overlay_, LV_OBJ_FLAG_HIDDEN);
+    }
+    if (sleeping) {
+        if (target_emotion_ != "clock_sleep" || !emotion_uses_image_) {
+            const uint32_t seq = ++emotion_seq_;
+            current_emotion_ = "clock_sleep";
+            target_emotion_ = "clock_sleep";
+            if (PlayGifAssetLocked("clock_sleep_in", true, seq)) {
+                emotion_phase_ = EmotionPhase::kIn;
+            } else {
+                PlayGifAssetLocked("clock_sleep", false, seq);
+                emotion_phase_ = EmotionPhase::kLoop;
+            }
+        }
+    } else if (target_emotion_ == "clock_sleep") {
+        const uint32_t seq = ++emotion_seq_;
+        current_emotion_ = "clock_sleep";
+        target_emotion_ = "clock_board";
+        if (PlayGifAssetLocked("clock_sleep_out", true, seq)) {
+            emotion_phase_ = EmotionPhase::kOut;
+        } else {
+            current_emotion_ = "clock_board";
+            emotion_phase_ = EmotionPhase::kLoop;
+            PlayGifAssetLocked("clock_board", false, seq);
+        }
+    } else if (target_emotion_ != "clock_board" || !emotion_uses_image_) {
         const uint32_t seq = ++emotion_seq_;
         current_emotion_ = "clock_board";
         target_emotion_ = "clock_board";
@@ -2005,7 +2141,30 @@ void LcdDisplay::EnsureClockBoardGifLocked() {
     }
 }
 
-void LcdDisplay::ShowClockBoard(const char* time_text, const char* date_text, bool non_blocking) {
+void LcdDisplay::EnsurePcMonitorGifLocked() {
+    if (clock_label_ != nullptr) {
+        lv_obj_add_flag(clock_label_, LV_OBJ_FLAG_HIDDEN);
+    }
+    if (board_overlay_ != nullptr) {
+        lv_obj_add_flag(board_overlay_, LV_OBJ_FLAG_HIDDEN);
+    }
+    if (target_emotion_ != "pc_monitor" || !emotion_uses_image_) {
+        const uint32_t seq = ++emotion_seq_;
+        current_emotion_ = "pc_monitor";
+        target_emotion_ = "pc_monitor";
+        emotion_phase_ = EmotionPhase::kLoop;
+        PlayGifAssetLocked("pc_monitor", false, seq);
+    }
+    bool cam_or_preview =
+        live_cam_active_.load() ||
+        (preview_image_ != nullptr && !lv_obj_has_flag(preview_image_, LV_OBJ_FLAG_HIDDEN));
+    if (pc_monitor_overlay_ != nullptr && !cam_or_preview) {
+        lv_obj_remove_flag(pc_monitor_overlay_, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+void LcdDisplay::ShowClockBoard(const char* time_text, const char* date_text, bool non_blocking,
+                                bool sleeping) {
     if (!setup_ui_called_ || board_overlay_ == nullptr) {
         return;
     }
@@ -2020,7 +2179,7 @@ void LcdDisplay::ShowClockBoard(const char* time_text, const char* date_text, bo
         ~UnlockGuard() { self->Unlock(); }
     } unlock_guard{this};
     BoardMode prev = board_mode_.exchange(BoardMode::kClock);
-    EnsureClockBoardGifLocked();
+    EnsureClockBoardGifLocked(sleeping);
 
     const char* new_time = time_text ? time_text : "--:--";
     const char* new_date = date_text ? date_text : "";
@@ -2113,6 +2272,91 @@ void LcdDisplay::ShowNoteBoard(const char* header_text, const char* body_text) {
     lv_label_set_text(board_note_body_label_, body_text ? body_text : "");
 }
 
+void LcdDisplay::ShowPcMonitorBoard(const PcMonitorStats& stats, bool non_blocking) {
+    if (!setup_ui_called_ || pc_monitor_overlay_ == nullptr) {
+        return;
+    }
+    if (!Lock(non_blocking ? 50 : 30000)) {
+        if (!non_blocking) {
+            ESP_LOGE(TAG, "Failed to lock display");
+        }
+        return;
+    }
+    struct UnlockGuard {
+        LcdDisplay* self;
+        ~UnlockGuard() { self->Unlock(); }
+    } unlock_guard{this};
+    board_mode_.store(BoardMode::kPcMonitor);
+    EnsurePcMonitorGifLocked();
+
+    if (!stats.online) {
+        for (int i = 0; i < 4; i++) {
+            lv_obj_add_flag(pc_metric_name_[i], LV_OBJ_FLAG_HIDDEN);
+            lv_obj_add_flag(lv_obj_get_parent(pc_metric_bar_fill_[i]), LV_OBJ_FLAG_HIDDEN);
+            lv_obj_add_flag(pc_metric_val_[i], LV_OBJ_FLAG_HIDDEN);
+        }
+        lv_obj_add_flag(pc_net_down_label_, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(pc_net_up_label_, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(pc_offline_label_, LV_OBJ_FLAG_HIDDEN);
+        return;
+    }
+
+    lv_obj_add_flag(pc_offline_label_, LV_OBJ_FLAG_HIDDEN);
+    char cpu_str[12], ram_str[12], disk_str[12];
+    snprintf(cpu_str, sizeof(cpu_str), "%d%%", std::clamp(stats.cpu_pct, 0, 100));
+    snprintf(ram_str, sizeof(ram_str), "%d%%", std::clamp(stats.ram_pct, 0, 100));
+    snprintf(disk_str, sizeof(disk_str), "%d%%", std::clamp(stats.disk_pct, 0, 100));
+
+    const char* names[4] = {"CPU", "RAM", "Disk", stats.metric4_label.c_str()};
+    const char* vals[4] = {cpu_str, ram_str, disk_str, stats.metric4_val.c_str()};
+    int pcts[4] = {
+        std::clamp(stats.cpu_pct, 0, 100),
+        std::clamp(stats.ram_pct, 0, 100),
+        std::clamp(stats.disk_pct, 0, 100),
+        std::clamp(stats.metric4_pct, 0, 100),
+    };
+    bool warns[4] = {
+        stats.cpu_pct >= 85,
+        stats.ram_pct >= 85,
+        stats.disk_pct >= 85,
+        stats.metric4_warn,
+    };
+
+    for (int i = 0; i < 4; i++) {
+        lv_obj_remove_flag(pc_metric_name_[i], LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(lv_obj_get_parent(pc_metric_bar_fill_[i]), LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(pc_metric_val_[i], LV_OBJ_FLAG_HIDDEN);
+
+        const char* cur_name = lv_label_get_text(pc_metric_name_[i]);
+        if (!cur_name || strcmp(cur_name, names[i]) != 0) {
+            lv_label_set_text(pc_metric_name_[i], names[i]);
+        }
+        const char* cur_val = lv_label_get_text(pc_metric_val_[i]);
+        if (!cur_val || strcmp(cur_val, vals[i]) != 0) {
+            lv_label_set_text(pc_metric_val_[i], vals[i]);
+        }
+        int32_t new_w = (pcts[i] * 94) / 100;
+        if (new_w != lv_obj_get_width(pc_metric_bar_fill_[i])) {
+            lv_obj_set_width(pc_metric_bar_fill_[i], new_w);
+        }
+        lv_obj_set_style_bg_color(pc_metric_bar_fill_[i],
+                                  warns[i] ? lv_color_hex(0xE11D48) : lv_color_hex(0xEC4899), 0);
+    }
+
+    lv_obj_remove_flag(pc_net_down_label_, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_remove_flag(pc_net_up_label_, LV_OBJ_FLAG_HIDDEN);
+    std::string down_line = "D: " + stats.net_down_text;
+    std::string up_line = "U: " + stats.net_up_text;
+    const char* cur_d = lv_label_get_text(pc_net_down_label_);
+    if (!cur_d || strcmp(cur_d, down_line.c_str()) != 0) {
+        lv_label_set_text(pc_net_down_label_, down_line.c_str());
+    }
+    const char* cur_u = lv_label_get_text(pc_net_up_label_);
+    if (!cur_u || strcmp(cur_u, up_line.c_str()) != 0) {
+        lv_label_set_text(pc_net_up_label_, up_line.c_str());
+    }
+}
+
 void LcdDisplay::HideBoard(bool restore_neutral) {
     DisplayLockGuard lock(this);
     if (board_mode_.load() == BoardMode::kNone && !restore_neutral) {
@@ -2122,12 +2366,23 @@ void LcdDisplay::HideBoard(bool restore_neutral) {
     if (board_overlay_ != nullptr) {
         lv_obj_add_flag(board_overlay_, LV_OBJ_FLAG_HIDDEN);
     }
+    if (pc_monitor_overlay_ != nullptr) {
+        lv_obj_add_flag(pc_monitor_overlay_, LV_OBJ_FLAG_HIDDEN);
+    }
     if (clock_label_ != nullptr) {
         lv_obj_remove_flag(clock_label_, LV_OBJ_FLAG_HIDDEN);
         last_displayed_clock_min_ = -1;
     }
     if (restore_neutral && emoji_image_ != nullptr) {
         const uint32_t seq = ++emotion_seq_;
+        if (target_emotion_ == "clock_sleep") {
+            current_emotion_ = "clock_sleep";
+            target_emotion_ = "neutral";
+            if (PlayGifAssetLocked("clock_sleep_out", true, seq)) {
+                emotion_phase_ = EmotionPhase::kOut;
+                return;
+            }
+        }
         current_emotion_ = "neutral";
         target_emotion_ = "neutral";
         emotion_phase_ = EmotionPhase::kLoop;

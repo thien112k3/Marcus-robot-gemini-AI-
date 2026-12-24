@@ -9,8 +9,9 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 
+#include "lcd_display.h"
+
 class Esp32Camera;
-class LcdDisplay;
 
 enum class CameraMode {
     kNormal,
@@ -49,6 +50,8 @@ public:
 
     void SetClockMode(bool enabled);
     bool IsClockMode() const;
+    void SetPcMonitorMode(bool enabled);
+    bool IsPcMonitorMode() const { return pc_monitor_mode_.load(); }
     std::string SetNote(const std::string& text, const std::string& remind_at = "", int duration_minutes = 0);
     void ClearNote();
 
@@ -66,8 +69,12 @@ private:
     };
 
     static void ViewfinderTaskEntry(void* arg);
+    static void PcMonitorTaskEntry(void* arg);
     static void TickTimerCallback(void* arg);
     void ViewfinderLoop();
+    void PcMonitorLoop();
+    std::string ResolvePcStatsUrl() const;
+    void RestoreNightDimming();
     void OnOneSecondTick();
     void ScheduleBoardRefresh(bool periodic_tick = false);
     void RefreshBoardDisplay(bool non_blocking = false);
@@ -101,6 +108,14 @@ private:
 
     bool clock_mode_ = false;
     bool clock_colon_on_ = true;
+    int clock_mode_elapsed_sec_ = 0;
+    bool clock_sleeping_ = false;
+    bool clock_night_dimmed_ = false;
+    uint8_t saved_brightness_ = 80;
+
+    std::atomic<bool> pc_monitor_mode_{false};
+    TaskHandle_t pc_monitor_task_ = nullptr;
+    LcdDisplay::PcMonitorStats pc_stats_;
 
     bool note_active_ = false;
     std::string note_text_;

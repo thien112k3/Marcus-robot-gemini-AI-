@@ -294,6 +294,7 @@
         <div class="board-bar">
           <button id="btnClock" class="secondary" onclick="toggleClock()">🕒 Mở Đồng Hồ</button>
           <button id="btnFocus" class="secondary" onclick="toggleFocus()">🍅 Focus</button>
+          <button id="btnPcMon" class="secondary" onclick="togglePcMonitor()">💻 PC Monitor</button>
           <input id="focusWorkMin" type="number" min="1" max="120" value="25" title="Phút tập trung" style="flex:0 0 54px;min-width:54px" />
           <input id="focusBreakMin" type="number" min="0" max="60" value="5" title="Phút nghỉ (0 = về bình thường)" style="flex:0 0 50px;min-width:50px" />
           <input id="noteText" placeholder="Ghim lên bảng (vd: Họp lúc 15h)..." />
@@ -385,7 +386,7 @@
         dot.classList.remove("online");
         label.textContent = "Chưa có ESP32 kết nối";
         document.getElementById("devInfo").textContent = "Đang chờ ESP32 gọi /ota/ hoặc /ws";
-        syncBoardUI({ clock_mode: false, focus_active: false, note_text: "", note_remind_at: "" });
+        syncBoardUI({ clock_mode: false, focus_active: false, pc_monitor_mode: false, note_text: "", note_remind_at: "" });
         syncMusicUI({ playing: false, title: "", source: "" });
       }
       if (Array.isArray(st.local_music)) {
@@ -442,7 +443,7 @@
       }
     }
 
-    let boardState = { clock_mode: false, focus_active: false, note_text: "", note_remind_at: "" };
+    let boardState = { clock_mode: false, focus_active: false, pc_monitor_mode: false, note_text: "", note_remind_at: "" };
     let boardBusy = false;
 
     function setBoardButtonsDisabled(disabled) {
@@ -468,10 +469,35 @@
       boardState = { ...boardState, ...st };
       const btnClock = document.getElementById("btnClock");
       const btnFocus = document.getElementById("btnFocus");
+      const btnPcMon = document.getElementById("btnPcMon");
       btnClock.textContent = boardState.clock_mode ? "🕒 Tắt Đồng Hồ" : "🕒 Mở Đồng Hồ";
       btnClock.classList.toggle("active", !!boardState.clock_mode);
       btnFocus.textContent = boardState.focus_active ? "⏹ Dừng Focus" : "🍅 Focus";
       btnFocus.classList.toggle("active", !!boardState.focus_active);
+      if (btnPcMon) {
+        btnPcMon.textContent = boardState.pc_monitor_mode ? "💻 Tắt PC" : "💻 PC Monitor";
+        btnPcMon.classList.toggle("active", !!boardState.pc_monitor_mode);
+      }
+    }
+
+    async function togglePcMonitor() {
+      await runBoardAction(async () => {
+        const res = await fetch("/api/pc-monitor", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ enabled: !boardState.pc_monitor_mode }),
+        });
+        const data = await res.json();
+        if (!data.ok) {
+          addLog("err", data.error || "Lỗi bật/tắt PC Monitor");
+        } else {
+          syncBoardUI({
+            pc_monitor_mode: !!data.pc_monitor_mode,
+            clock_mode: (data.result && typeof data.result.clock_mode === "boolean") ? data.result.clock_mode : boardState.clock_mode,
+            focus_active: (data.result && typeof data.result.active === "boolean") ? data.result.active : boardState.focus_active,
+          });
+        }
+      });
     }
 
     async function toggleClock() {
@@ -488,6 +514,7 @@
           syncBoardUI({
             clock_mode: !!data.clock_mode,
             focus_active: (data.result && typeof data.result.active === "boolean") ? data.result.active : boardState.focus_active,
+            pc_monitor_mode: (data.result && typeof data.result.pc_monitor_mode === "boolean") ? data.result.pc_monitor_mode : boardState.pc_monitor_mode,
           });
         }
       });
@@ -512,6 +539,7 @@
           syncBoardUI({
             focus_active: !!data.focus_active,
             clock_mode: (data.result && typeof data.result.clock_mode === "boolean") ? data.result.clock_mode : boardState.clock_mode,
+            pc_monitor_mode: (data.result && typeof data.result.pc_monitor_mode === "boolean") ? data.result.pc_monitor_mode : boardState.pc_monitor_mode,
           });
         }
       });

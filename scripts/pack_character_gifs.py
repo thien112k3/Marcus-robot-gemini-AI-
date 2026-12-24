@@ -28,6 +28,10 @@ ASSET_MAP: list[tuple[str, str]] = [
     ("sad/sad_in.gif", "sad_in.gif"),
     ("sad/sad_out.gif", "sad_out.gif"),
     ("../clock/clock_board_idle.gif", "clock_board.gif"),
+    ("../clock/clock sleep/clock_board_sleeping_in.gif", "clock_sleep_in.gif"),
+    ("../clock/clock sleep/clock_board_sleeping_loop.gif", "clock_sleep.gif"),
+    ("../clock/clock sleep/clock_board_sleeping_out.gif", "clock_sleep_out.gif"),
+    ("../clock/PC monitor/pc_monitor_idle.gif", "pc_monitor.gif"),
     ("angry/angry_loop.gif", "angry.gif"),
     ("angry/angry_in.gif", "angry_in.gif"),
     ("angry/angry_out.gif", "angry_out.gif"),
@@ -40,7 +44,15 @@ TARGET_SIZE = (240, 240)
 PALETTE_COLORS = 127  # index 0..126 opaque colors, index 127+ reserved for sentinel transparency
 TRANS_IDX = 127
 DELTA_THRESH = 6
-NEW_ASSET_DELTA_THRESH = {"greeting.gif": 10, "speaking.gif": 10, "clock_board.gif": 8}
+NEW_ASSET_DELTA_THRESH = {
+    "greeting.gif": 10,
+    "speaking.gif": 10,
+    "clock_board.gif": 8,
+    "clock_sleep_in.gif": 8,
+    "clock_sleep.gif": 8,
+    "clock_sleep_out.gif": 8,
+    "pc_monitor.gif": 8,
+}
 
 
 def optimize_gif(src_path: Path, dst_path: Path, delta_thresh: int = DELTA_THRESH) -> tuple[int, int, bool]:
