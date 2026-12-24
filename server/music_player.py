@@ -141,6 +141,15 @@ def get_ffmpeg_exe() -> str:
     return imageio_ffmpeg.get_ffmpeg_exe()
 
 
+def _detect_js_runtimes() -> dict[str, dict[str, str]]:
+    runtimes: dict[str, dict[str, str]] = {}
+    for name in ("deno", "node", "bun", "quickjs"):
+        path = shutil.which(name)
+        if path:
+            runtimes[name] = {"path": path}
+    return runtimes
+
+
 def _extract_youtube_sync(query: str) -> dict[str, Any]:
     import yt_dlp
 
@@ -156,6 +165,7 @@ def _extract_youtube_sync(query: str) -> dict[str, Any]:
             "noplaylist": True,
             "playlistend": 5,
             "socket_timeout": 10,
+            "source_address": "0.0.0.0",
         }
         with yt_dlp.YoutubeDL(search_opts) as ydl:
             res = ydl.extract_info(f"ytsearch5:{q}", download=False)
@@ -188,14 +198,23 @@ def _extract_youtube_sync(query: str) -> dict[str, Any]:
             }
         target_url = picked_url
 
+    js_runtimes = _detect_js_runtimes()
+    fmt_selector = (
+        "bestaudio[ext=m4a]/bestaudio[protocol^=m3u8]/234/233/bestaudio/best"
+        if js_runtimes
+        else "bestaudio[protocol^=m3u8]/234/233/bestaudio[ext=m4a]/bestaudio/best"
+    )
     ydl_opts: dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
         "playlist_items": "1",
-        "format": "bestaudio[ext=m4a]/bestaudio/best",
+        "format": fmt_selector,
         "socket_timeout": 12,
+        "source_address": "0.0.0.0",
     }
+    if js_runtimes:
+        ydl_opts["js_runtimes"] = js_runtimes
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(target_url, download=False)
         if not info:
@@ -216,13 +235,58 @@ def _extract_youtube_sync(query: str) -> dict[str, Any]:
         if not stream_url:
             return {"ok": False, "error": "Không lấy được đường dẫn audio từ YouTube."}
 
+        stream_url_str = str(stream_url)
+        primary_proto = str(info.get("protocol") or "").lower()
+        primary_id = str(info.get("format_id") or "")
+        primary_is_m3u8 = "m3u8" in primary_proto or ".m3u8" in stream_url_str.lower()
+        fallback_url = ""
+        best_score = (-1, -1.0)
+        for fmt in info.get("formats") or []:
+            f_url = str(fmt.get("url") or "")
+            if not f_url or f_url == stream_url_str:
+                continue
+            f_id = str(fmt.get("format_id") or "")
+            f_proto = str(fmt.get("protocol") or "").lower()
+            vcodec = fmt.get("vcodec")
+            acodec = fmt.get("acodec")
+            res_str = str(fmt.get("resolution") or "").lower()
+            is_m3u8 = "m3u8" in f_proto or ".m3u8" in f_url.lower()
+            is_audio_only = (
+                f_id in ("233", "234", "139", "140", "141", "249", "250", "251")
+                or res_str == "audio only"
+                or (vcodec in (None, "none") and (is_m3u8 or acodec not in (None, "none")))
+            )
+            if not is_audio_only:
+                continue
+            if not primary_is_m3u8 and is_m3u8:
+                prio = 3 if f_id == "234" else (2 if f_id == "233" else 1)
+                tbr = float(fmt.get("tbr") or fmt.get("abr") or 0.0)
+                score = (prio, tbr)
+                if score > best_score:
+                    best_score = score
+                    fallback_url = f_url
+            elif primary_is_m3u8 and not is_m3u8:
+                prio = 3 if f_id == "140" else 1
+                tbr = float(fmt.get("tbr") or fmt.get("abr") or 0.0)
+                score = (prio, tbr)
+                if score > best_score:
+                    best_score = score
+                    fallback_url = f_url
+
+        logger.info(
+            "YouTube format picked: id=%s proto=%s fallback=%s",
+            primary_id,
+            primary_proto,
+            bool(fallback_url),
+        )
         headers = dict(info.get("http_headers") or {})
         return {
             "ok": True,
             "source": "youtube",
             "title": str(info.get("title") or q),
             "webpage_url": str(info.get("webpage_url") or target_url),
-            "stream_url": str(stream_url),
+            "stream_url": stream_url_str,
+            "fallback_url": fallback_url,
             "http_headers": headers,
             "duration": int(info.get("duration") or 0),
         }
@@ -239,7 +303,7 @@ async def resolve_track(query: str, source: str = "auto") -> dict[str, Any]:
     t0 = time.perf_counter()
     if q.startswith("http://") or q.startswith("https://"):
         try:
-            res = await asyncio.wait_for(asyncio.to_thread(_extract_youtube_sync, q), timeout=18.0)
+            res = await asyncio.wait_for(asyncio.to_thread(_extract_youtube_sync, q), timeout=22.0)
             if res.get("ok"):
                 logger.info(
                     "Resolved %s track in %.2fs: %s",
@@ -250,7 +314,7 @@ async def resolve_track(query: str, source: str = "auto") -> dict[str, Any]:
             return res
         except asyncio.TimeoutError:
             logger.warning("YouTube URL resolve timed out for %s", q)
-            return {"ok": False, "error": "Tìm nhạc YouTube quá thời gian (18s). Thử lại hoặc chọn bài cụ thể hơn."}
+            return {"ok": False, "error": "Tìm nhạc YouTube quá thời gian (22s). Thử lại hoặc chọn bài cụ thể hơn."}
         except Exception as exc:
             logger.warning("YouTube URL resolve failed for %s: %s", q, exc)
             return {"ok": False, "error": f"Lỗi YouTube: {exc}"}
@@ -278,7 +342,7 @@ async def resolve_track(query: str, source: str = "auto") -> dict[str, Any]:
         return {"ok": False, "error": "Chưa nhập tên bài hát hoặc đường link."}
 
     try:
-        res = await asyncio.wait_for(asyncio.to_thread(_extract_youtube_sync, q), timeout=18.0)
+        res = await asyncio.wait_for(asyncio.to_thread(_extract_youtube_sync, q), timeout=22.0)
         if res.get("ok"):
             logger.info(
                 "Resolved %s track in %.2fs: %s",
@@ -291,7 +355,7 @@ async def resolve_track(query: str, source: str = "auto") -> dict[str, Any]:
         return res
     except asyncio.TimeoutError:
         logger.warning("YouTube search timed out for '%s'", q)
-        return {"ok": False, "error": "Tìm nhạc YouTube quá thời gian (18s). Thử ghi rõ tên bài hát hơn."}
+        return {"ok": False, "error": "Tìm nhạc YouTube quá thời gian (22s). Thử ghi rõ tên bài hát hơn."}
     except Exception as exc:
         logger.warning("YouTube search resolve failed for '%s': %s", q, exc)
         return {"ok": False, "error": f"Lỗi tìm nhạc YouTube: {exc}"}
@@ -370,90 +434,119 @@ class MusicStreamController:
         gain_provider: Callable[[bytes, float], bytes],
         get_gain: Callable[[], float],
     ) -> None:
-        stream_url = str(track.get("stream_url") or "")
+        primary_url = str(track.get("stream_url") or "")
+        fallback_url = str(track.get("fallback_url") or "")
+        candidates: list[str] = [primary_url] if primary_url else []
+        if fallback_url and fallback_url != primary_url:
+            candidates.append(fallback_url)
         http_headers: dict[str, Any] = track.get("http_headers") or {}
-        is_http = stream_url.startswith("http://") or stream_url.startswith("https://")
         ended_normally = False
         frames_sent = 0
         proc: asyncio.subprocess.Process | None = None
 
         try:
             ffmpeg_exe = get_ffmpeg_exe()
-            cmd: list[str] = [ffmpeg_exe, "-hide_banner", "-loglevel", "error"]
-            if is_http:
+            for idx, stream_url in enumerate(candidates):
+                if gen != self._generation:
+                    return
+                is_http = stream_url.startswith("http://") or stream_url.startswith("https://")
+                ended_normally = False
+                frames_sent = 0
+                cmd: list[str] = [ffmpeg_exe, "-hide_banner", "-loglevel", "error"]
+                if is_http:
+                    cmd.extend(
+                        ["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "3"]
+                    )
+                    if http_headers:
+                        header_lines = "".join(f"{k}: {v}\r\n" for k, v in http_headers.items())
+                        cmd.extend(["-headers", header_lines])
                 cmd.extend(
-                    ["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "3"]
+                    [
+                        "-i",
+                        stream_url,
+                        "-vn",
+                        "-acodec",
+                        "pcm_s16le",
+                        "-ar",
+                        "24000",
+                        "-ac",
+                        "1",
+                        "-f",
+                        "s16le",
+                        "pipe:1",
+                    ]
                 )
-                if http_headers:
-                    header_lines = "".join(f"{k}: {v}\r\n" for k, v in http_headers.items())
-                    cmd.extend(["-headers", header_lines])
-            cmd.extend(
-                [
-                    "-i",
-                    stream_url,
-                    "-vn",
-                    "-acodec",
-                    "pcm_s16le",
-                    "-ar",
-                    "24000",
-                    "-ac",
-                    "1",
-                    "-f",
-                    "s16le",
-                    "pipe:1",
-                ]
-            )
 
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            if gen != self._generation:
-                await self._terminate_proc(proc)
-                return
-            self._proc = proc
-            logger.info("Music ffmpeg started: %s (%s)", track.get("title"), track.get("source"))
-            assert proc.stdout is not None
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                if gen != self._generation:
+                    await self._terminate_proc(proc)
+                    return
+                self._proc = proc
+                label = "primary" if idx == 0 else "fallback"
+                logger.info(
+                    "Music ffmpeg started (%s): %s (%s)",
+                    label,
+                    track.get("title"),
+                    track.get("source"),
+                )
+                assert proc.stdout is not None
 
-            remainder = bytearray()
-            read_size = max(frame_bytes * 4, 4800)
-            while gen == self._generation:
-                chunk = await proc.stdout.read(read_size)
-                if not chunk:
-                    ended_normally = True
-                    break
-                remainder.extend(chunk)
-                while len(remainder) >= frame_bytes and gen == self._generation:
-                    raw_frame = bytes(remainder[:frame_bytes])
-                    del remainder[:frame_bytes]
+                remainder = bytearray()
+                read_size = max(frame_bytes * 4, 4800)
+                while gen == self._generation:
+                    chunk = await proc.stdout.read(read_size)
+                    if not chunk:
+                        ended_normally = True
+                        break
+                    remainder.extend(chunk)
+                    while len(remainder) >= frame_bytes and gen == self._generation:
+                        raw_frame = bytes(remainder[:frame_bytes])
+                        del remainder[:frame_bytes]
+                        gain = max(0.05, min(1.2, float(get_gain())))
+                        scaled = gain_provider(raw_frame, gain)
+                        keep_going = await on_frame(scaled)
+                        frames_sent += 1
+                        if not keep_going:
+                            return
+
+                if ended_normally and remainder and gen == self._generation:
+                    pad_len = frame_bytes - len(remainder)
+                    raw_frame = bytes(remainder) + (b"\x00" * pad_len)
                     gain = max(0.05, min(1.2, float(get_gain())))
                     scaled = gain_provider(raw_frame, gain)
-                    keep_going = await on_frame(scaled)
+                    await on_frame(scaled)
                     frames_sent += 1
-                    if not keep_going:
-                        return
 
-            if ended_normally and remainder and gen == self._generation:
-                pad_len = frame_bytes - len(remainder)
-                raw_frame = bytes(remainder) + (b"\x00" * pad_len)
-                gain = max(0.05, min(1.2, float(get_gain())))
-                scaled = gain_provider(raw_frame, gain)
-                await on_frame(scaled)
-                frames_sent += 1
+                if proc.returncode is None:
+                    await proc.wait()
+                if (not ended_normally or frames_sent == 0) and proc.stderr is not None:
+                    err_txt = (await proc.stderr.read()).decode("utf-8", errors="ignore").strip()
+                    if err_txt:
+                        logger.warning("ffmpeg stderr (%s): %s", label, err_txt[:300])
+                logger.info(
+                    "Music ffmpeg finished (%s): %s (frames=%d, normal=%s)",
+                    label,
+                    track.get("title"),
+                    frames_sent,
+                    ended_normally,
+                )
+                await self._terminate_proc(proc)
+                if self._proc is proc:
+                    self._proc = None
+                proc = None
 
-            if proc.returncode is None:
-                await proc.wait()
-            if (not ended_normally or frames_sent == 0) and proc.stderr is not None:
-                err_txt = (await proc.stderr.read()).decode("utf-8", errors="ignore").strip()
-                if err_txt:
-                    logger.warning("ffmpeg stderr: %s", err_txt[:300])
-            logger.info(
-                "Music ffmpeg finished: %s (frames=%d, normal=%s)",
-                track.get("title"),
-                frames_sent,
-                ended_normally,
-            )
+                if frames_sent > 0 or gen != self._generation:
+                    break
+                if idx + 1 < len(candidates):
+                    logger.warning(
+                        "Primary stream returned 0 frames for '%s', retrying with fallback URL",
+                        track.get("title"),
+                    )
+            ended_normally = ended_normally and frames_sent > 0
         except asyncio.CancelledError:
             raise
         except Exception as exc:

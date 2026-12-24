@@ -427,11 +427,22 @@ class DeviceSession:
 
         async def _on_music_finish(ended_normally: bool) -> None:
             if self.music_playing and gen == self.turn_generation:
+                failed_empty = (not ended_normally) and (not self.speaking)
                 self.music_playing = False
                 self.music_title = ""
                 self.music_source = ""
                 await self._enqueue_pacer((gen, "end", b""))
                 await self.broadcast_music_state()
+                if failed_empty:
+                    if self._pinned_emotion is None:
+                        await self._send_emotion("neutral", force=True, hold=False)
+                    await ui_hub.broadcast(
+                        {
+                            "type": "error",
+                            "message": "Không mở được luồng nhạc YouTube, thử lại hoặc chọn bài khác.",
+                            "session_id": self.session_id,
+                        }
+                    )
                 if self._gemini_idle_closed and not self._closed and not self._reconnecting_gemini:
                     self._reconnecting_gemini = True
                     self._reconnect_task = asyncio.create_task(
