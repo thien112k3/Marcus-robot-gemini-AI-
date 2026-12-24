@@ -1057,9 +1057,16 @@ void LcdDisplay::SetupUI() {
     lv_obj_align(board_note_body_label_, LV_ALIGN_TOP_MID, 0, 20);
     lv_obj_add_flag(board_note_body_label_, LV_OBJ_FLAG_HIDDEN);
 
-    /* PC Monitor overlay anchored over pc_monitor.gif blank interior (x=20..220, y=112..228) */
+    /* PC Monitor overlay aligned pixel-for-pixel with pc_monitor.gif baked-in layout.
+     * Overlay origin is screen (x=18, y=112), size 204x119.
+     * Baked-in elements on pc_monitor.gif:
+     *   - Left labels: CPU, RAM, Disk, Temp
+     *   - 4 bar tracks: screen x=72..171 (w=100), y=117, 142, 167, 192 (h=13, pitch=25)
+     *   - Right "--" placeholders: screen x=201..213, y=123..126 (+25px)
+     *   - Bottom icons: ▼ (x=29..38) + "--" (x=42..52), ▲ (x=127..136) + "--" (x=140..150) at y=223..225
+     */
     pc_monitor_overlay_ = lv_obj_create(screen);
-    lv_obj_set_size(pc_monitor_overlay_, 200, 116);
+    lv_obj_set_size(pc_monitor_overlay_, 204, 119);
     lv_obj_align(pc_monitor_overlay_, LV_ALIGN_TOP_MID, 0, 112);
     lv_obj_set_style_bg_opa(pc_monitor_overlay_, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(pc_monitor_overlay_, 0, 0);
@@ -1068,19 +1075,22 @@ void LcdDisplay::SetupUI() {
     lv_obj_remove_flag(pc_monitor_overlay_, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(pc_monitor_overlay_, LV_OBJ_FLAG_HIDDEN);
 
-    static const char* kPcRowNames[4] = {"CPU", "RAM", "Disk", "Temp"};
-    for (int i = 0; i < 4; i++) {
-        int32_t row_y = 4 + i * 23;
-        pc_metric_name_[i] = lv_label_create(pc_monitor_overlay_);
-        lv_obj_set_width(pc_metric_name_[i], 44);
-        lv_obj_set_pos(pc_metric_name_[i], 4, row_y);
-        lv_obj_set_style_text_color(pc_metric_name_[i], lv_color_hex(0x5B1F37), 0);
-        lv_obj_set_style_text_align(pc_metric_name_[i], LV_TEXT_ALIGN_LEFT, 0);
-        lv_label_set_text(pc_metric_name_[i], kPcRowNames[i]);
+    // Only create row-4 label as an opaque white mask when falling back from "Temp" to e.g. "Pin"
+    pc_metric_name_[3] = lv_label_create(pc_monitor_overlay_);
+    lv_obj_set_size(pc_metric_name_[3], 46, 20);
+    lv_obj_set_pos(pc_metric_name_[3], 6, 78);
+    lv_obj_set_style_bg_color(pc_metric_name_[3], lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_bg_opa(pc_metric_name_[3], LV_OPA_COVER, 0);
+    lv_obj_set_style_text_color(pc_metric_name_[3], lv_color_hex(0x5B1F37), 0);
+    lv_obj_set_style_text_align(pc_metric_name_[3], LV_TEXT_ALIGN_LEFT, 0);
+    lv_label_set_text(pc_metric_name_[3], "Pin");
+    lv_obj_add_flag(pc_metric_name_[3], LV_OBJ_FLAG_HIDDEN);
 
+    for (int i = 0; i < 4; i++) {
+        int32_t bar_y = 5 + i * 25;
         lv_obj_t* track = lv_obj_create(pc_monitor_overlay_);
-        lv_obj_set_size(track, 94, 12);
-        lv_obj_set_pos(track, 50, row_y + 4);
+        lv_obj_set_size(track, 100, 13);
+        lv_obj_set_pos(track, 54, bar_y);
         lv_obj_set_style_radius(track, 6, 0);
         lv_obj_set_style_border_width(track, 0, 0);
         lv_obj_set_style_pad_all(track, 0, 0);
@@ -1090,7 +1100,7 @@ void LcdDisplay::SetupUI() {
         lv_obj_remove_flag(track, LV_OBJ_FLAG_SCROLLABLE);
 
         pc_metric_bar_fill_[i] = lv_obj_create(track);
-        lv_obj_set_size(pc_metric_bar_fill_[i], 0, 12);
+        lv_obj_set_size(pc_metric_bar_fill_[i], 0, 13);
         lv_obj_align(pc_metric_bar_fill_[i], LV_ALIGN_LEFT_MID, 0, 0);
         lv_obj_set_style_radius(pc_metric_bar_fill_[i], 6, 0);
         lv_obj_set_style_border_width(pc_metric_bar_fill_[i], 0, 0);
@@ -1100,30 +1110,42 @@ void LcdDisplay::SetupUI() {
         lv_obj_set_scrollbar_mode(pc_metric_bar_fill_[i], LV_SCROLLBAR_MODE_OFF);
         lv_obj_remove_flag(pc_metric_bar_fill_[i], LV_OBJ_FLAG_SCROLLABLE);
 
+        // Opaque white background cleanly masks baked-in "--" dashes at screen x=201..213
         pc_metric_val_[i] = lv_label_create(pc_monitor_overlay_);
-        lv_obj_set_width(pc_metric_val_[i], 50);
-        lv_obj_set_pos(pc_metric_val_[i], 146, row_y);
+        lv_obj_set_size(pc_metric_val_[i], 44, 18);
+        lv_obj_set_pos(pc_metric_val_[i], 157, 3 + i * 25);
+        lv_obj_set_style_bg_color(pc_metric_val_[i], lv_color_hex(0xFFFFFF), 0);
+        lv_obj_set_style_bg_opa(pc_metric_val_[i], LV_OPA_COVER, 0);
         lv_obj_set_style_text_color(pc_metric_val_[i], lv_color_hex(0xE11D48), 0);
         lv_obj_set_style_text_align(pc_metric_val_[i], LV_TEXT_ALIGN_RIGHT, 0);
         lv_label_set_text(pc_metric_val_[i], "--");
     }
 
+    // Bottom network labels sit immediately right of baked ▼/▲ icons and mask baked "--"
     pc_net_down_label_ = lv_label_create(pc_monitor_overlay_);
-    lv_obj_set_width(pc_net_down_label_, 94);
-    lv_obj_set_pos(pc_net_down_label_, 4, 95);
+    lv_obj_set_size(pc_net_down_label_, 82, 16);
+    lv_obj_set_pos(pc_net_down_label_, 23, 102);
+    lv_obj_set_style_bg_color(pc_net_down_label_, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_bg_opa(pc_net_down_label_, LV_OPA_COVER, 0);
     lv_obj_set_style_text_color(pc_net_down_label_, lv_color_hex(0x5B1F37), 0);
     lv_obj_set_style_text_align(pc_net_down_label_, LV_TEXT_ALIGN_LEFT, 0);
-    lv_label_set_text(pc_net_down_label_, "D: 0 KB/s");
+    lv_label_set_text(pc_net_down_label_, "0 KB/s");
 
     pc_net_up_label_ = lv_label_create(pc_monitor_overlay_);
-    lv_obj_set_width(pc_net_up_label_, 94);
-    lv_obj_set_pos(pc_net_up_label_, 102, 95);
+    lv_obj_set_size(pc_net_up_label_, 80, 16);
+    lv_obj_set_pos(pc_net_up_label_, 121, 102);
+    lv_obj_set_style_bg_color(pc_net_up_label_, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_bg_opa(pc_net_up_label_, LV_OPA_COVER, 0);
     lv_obj_set_style_text_color(pc_net_up_label_, lv_color_hex(0x5B1F37), 0);
-    lv_obj_set_style_text_align(pc_net_up_label_, LV_TEXT_ALIGN_RIGHT, 0);
-    lv_label_set_text(pc_net_up_label_, "U: 0 KB/s");
+    lv_obj_set_style_text_align(pc_net_up_label_, LV_TEXT_ALIGN_LEFT, 0);
+    lv_label_set_text(pc_net_up_label_, "0 KB/s");
 
     pc_offline_label_ = lv_label_create(pc_monitor_overlay_);
-    lv_obj_set_width(pc_offline_label_, 180);
+    lv_obj_set_size(pc_offline_label_, 194, 110);
+    lv_obj_set_style_bg_color(pc_offline_label_, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_bg_opa(pc_offline_label_, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(pc_offline_label_, 8, 0);
+    lv_obj_set_style_pad_top(pc_offline_label_, 34, 0);
     lv_obj_set_style_text_color(pc_offline_label_, lv_color_hex(0x5B1F37), 0);
     lv_obj_set_style_text_align(pc_offline_label_, LV_TEXT_ALIGN_CENTER, 0);
     lv_label_set_text(pc_offline_label_, "PC Offline\nDang cho ket noi...");
@@ -2291,7 +2313,9 @@ void LcdDisplay::ShowPcMonitorBoard(const PcMonitorStats& stats, bool non_blocki
 
     if (!stats.online) {
         for (int i = 0; i < 4; i++) {
-            lv_obj_add_flag(pc_metric_name_[i], LV_OBJ_FLAG_HIDDEN);
+            if (pc_metric_name_[i] != nullptr) {
+                lv_obj_add_flag(pc_metric_name_[i], LV_OBJ_FLAG_HIDDEN);
+            }
             lv_obj_add_flag(lv_obj_get_parent(pc_metric_bar_fill_[i]), LV_OBJ_FLAG_HIDDEN);
             lv_obj_add_flag(pc_metric_val_[i], LV_OBJ_FLAG_HIDDEN);
         }
@@ -2307,7 +2331,6 @@ void LcdDisplay::ShowPcMonitorBoard(const PcMonitorStats& stats, bool non_blocki
     snprintf(ram_str, sizeof(ram_str), "%d%%", std::clamp(stats.ram_pct, 0, 100));
     snprintf(disk_str, sizeof(disk_str), "%d%%", std::clamp(stats.disk_pct, 0, 100));
 
-    const char* names[4] = {"CPU", "RAM", "Disk", stats.metric4_label.c_str()};
     const char* vals[4] = {cpu_str, ram_str, disk_str, stats.metric4_val.c_str()};
     int pcts[4] = {
         std::clamp(stats.cpu_pct, 0, 100),
@@ -2322,20 +2345,27 @@ void LcdDisplay::ShowPcMonitorBoard(const PcMonitorStats& stats, bool non_blocki
         stats.metric4_warn,
     };
 
+    if (pc_metric_name_[3] != nullptr) {
+        if (stats.metric4_label == "Temp") {
+            lv_obj_add_flag(pc_metric_name_[3], LV_OBJ_FLAG_HIDDEN);
+        } else {
+            const char* cur_name = lv_label_get_text(pc_metric_name_[3]);
+            if (!cur_name || strcmp(cur_name, stats.metric4_label.c_str()) != 0) {
+                lv_label_set_text(pc_metric_name_[3], stats.metric4_label.c_str());
+            }
+            lv_obj_remove_flag(pc_metric_name_[3], LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+
     for (int i = 0; i < 4; i++) {
-        lv_obj_remove_flag(pc_metric_name_[i], LV_OBJ_FLAG_HIDDEN);
         lv_obj_remove_flag(lv_obj_get_parent(pc_metric_bar_fill_[i]), LV_OBJ_FLAG_HIDDEN);
         lv_obj_remove_flag(pc_metric_val_[i], LV_OBJ_FLAG_HIDDEN);
 
-        const char* cur_name = lv_label_get_text(pc_metric_name_[i]);
-        if (!cur_name || strcmp(cur_name, names[i]) != 0) {
-            lv_label_set_text(pc_metric_name_[i], names[i]);
-        }
         const char* cur_val = lv_label_get_text(pc_metric_val_[i]);
         if (!cur_val || strcmp(cur_val, vals[i]) != 0) {
             lv_label_set_text(pc_metric_val_[i], vals[i]);
         }
-        int32_t new_w = (pcts[i] * 94) / 100;
+        int32_t new_w = pcts[i];
         if (new_w != lv_obj_get_width(pc_metric_bar_fill_[i])) {
             lv_obj_set_width(pc_metric_bar_fill_[i], new_w);
         }
@@ -2345,15 +2375,13 @@ void LcdDisplay::ShowPcMonitorBoard(const PcMonitorStats& stats, bool non_blocki
 
     lv_obj_remove_flag(pc_net_down_label_, LV_OBJ_FLAG_HIDDEN);
     lv_obj_remove_flag(pc_net_up_label_, LV_OBJ_FLAG_HIDDEN);
-    std::string down_line = "D: " + stats.net_down_text;
-    std::string up_line = "U: " + stats.net_up_text;
     const char* cur_d = lv_label_get_text(pc_net_down_label_);
-    if (!cur_d || strcmp(cur_d, down_line.c_str()) != 0) {
-        lv_label_set_text(pc_net_down_label_, down_line.c_str());
+    if (!cur_d || strcmp(cur_d, stats.net_down_text.c_str()) != 0) {
+        lv_label_set_text(pc_net_down_label_, stats.net_down_text.c_str());
     }
     const char* cur_u = lv_label_get_text(pc_net_up_label_);
-    if (!cur_u || strcmp(cur_u, up_line.c_str()) != 0) {
-        lv_label_set_text(pc_net_up_label_, up_line.c_str());
+    if (!cur_u || strcmp(cur_u, stats.net_up_text.c_str()) != 0) {
+        lv_label_set_text(pc_net_up_label_, stats.net_up_text.c_str());
     }
 }
 
